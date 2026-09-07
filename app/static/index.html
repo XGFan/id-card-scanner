@@ -97,10 +97,37 @@
   }
   #viewer.zoomed { cursor: grab; }
   #viewer.dragging { cursor: grabbing; }
+  #view-stage {
+    position: relative; display: flex; max-width: 100%; max-height: 100%;
+    will-change: transform;
+  }
   #view-img {
     max-width: 100%; max-height: 100%; object-fit: contain;
-    user-select: none; -webkit-user-select: none; will-change: transform;
+    user-select: none; -webkit-user-select: none; display: block;
   }
+  #view-overlay { position: absolute; inset: 0; width: 100%; height: 100%; }
+  #view-overlay .box { fill: none; stroke: #34c759; stroke-width: 2; }
+  #view-overlay .margin { fill: none; stroke: #34c759; stroke-dasharray: 6 6; opacity: .55; }
+  #view-overlay .arm { stroke: #34c759; stroke-width: 2; }
+  #view-overlay .handle { fill: #fff; stroke: #34c759; stroke-width: 2; cursor: pointer; }
+  #view-overlay .body { fill: transparent; cursor: move; }
+  #view-overlay .spin { fill: #34c759; stroke: #fff; stroke-width: 2; cursor: grab; }
+  #viewer.cropping { cursor: default; }
+
+  .rowbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  #printbar {
+    border: 1px solid light-dark(#d2d2d7, #3a3a3c); border-radius: 12px;
+    padding: 10px 12px; background: light-dark(#fff, #2c2c2e);
+    display: flex; gap: 10px 14px; flex-wrap: wrap; align-items: center;
+    font-size: .88rem;
+  }
+  #printbar label { display: flex; align-items: center; gap: 5px; }
+  #printbar input[type="number"] {
+    width: 56px; font-size: .85rem; padding: 4px 6px; border-radius: 7px;
+    border: 1px solid light-dark(#d2d2d7, #3a3a3c);
+    background: light-dark(#fff, #1c1c1e); color: inherit;
+  }
+  #printbar .note { flex-basis: 100%; margin: 0; font-size: .8rem; color: #b25000; }
   #view-placeholder {
     color: light-dark(#aeaeb2, #636366); font-size: .95rem;
     border: 2px dashed light-dark(#c7c7cc, #48484a); border-radius: 10px;
@@ -147,6 +174,21 @@
       <button id="btn-reset" class="ghost">重新开始</button>
     </div>
 
+    <div class="rowbar" id="cropbar" hidden>
+      <button id="btn-crop" class="ghost small">调整框选</button>
+      <button id="btn-crop-apply" class="small" hidden>应用框选</button>
+      <button id="btn-crop-auto" class="ghost small" hidden>恢复自动识别</button>
+    </div>
+
+    <section id="printbar" hidden>
+      <button id="btn-print"><span class="spinner"></span><span class="label">打印</span></button>
+      <label>份数 <input id="copies" type="number" min="1" max="99" value="1"></label>
+      <label><input id="mono" type="checkbox"> 黑白</label>
+      <label><input id="white" type="checkbox"> 白底省墨</label>
+      <label id="fitwrap" hidden><input id="fit" type="checkbox"> 完整打印（缩小约 5%）</label>
+      <p class="note" id="clipnote" hidden>内容超出可打区，打印时四边各约 8mm 会被裁掉；下载的 PDF 完整。</p>
+    </section>
+
     <p class="tip">预览区内：触摸板捏合或 Ctrl+滚轮缩放，缩放后可拖拽/双指平移，双击复位</p>
   </aside>
 
@@ -156,7 +198,10 @@
       <a id="download" href="/api/pdf" download hidden>下载 PDF</a>
     </div>
     <div id="viewer">
-      <img id="view-img" alt="预览" draggable="false" hidden>
+      <div id="view-stage" hidden>
+        <img id="view-img" alt="预览" draggable="false">
+        <svg id="view-overlay" hidden preserveAspectRatio="xMidYMid meet"></svg>
+      </div>
       <div id="view-placeholder">未扫描</div>
     </div>
   </section>
@@ -167,6 +212,7 @@ const $ = (id) => document.getElementById(id);
 const scanButtons = [$('btn-a'), $('btn-b')];
 let scanning = false;
 let deviceOk = false;
+let canPrint = false;
 let lastState = { mode: 'duplex', front: null, back: null };
 
 /* 模式 → 该模式下的面，与服务端 main.MODES 一致 */
@@ -192,12 +238,19 @@ function setHint(text, isError = false) {
 
 const viewer = $('viewer');
 const viewImg = $('view-img');
+const stage = $('view-stage');
+const overlay = $('view-overlay');
 const view = { tab: 'front', scale: 1, tx: 0, ty: 0 };
+/* 框选编辑态：null 表示没在框选。rect 用原始扫描图坐标，与服务端同一套语义 */
+let crop = null;
+
+const whiteGround = () => $('white').checked;
 
 function tabSrc(tab, state) {
   if (tab === 'composite') {
     const stamps = sides().map((side) => state[side] && state[side].ts);
-    return stamps.every(Boolean) ? `/api/composite?t=${stamps.join('-')}` : null;
+    if (!stamps.every(Boolean)) return null;
+    return `/api/composite?t=${stamps.join('-')}&white=${whiteGround()}`;
   }
   return state[tab] ? `/api/preview/${tab}?t=${state[tab].ts}` : null;
 }
@@ -232,8 +285,9 @@ function buildTabs() {
 }
 
 function applyTransform() {
-  viewImg.style.transform = `translate(${view.tx}px, ${view.ty}px) scale(${view.scale})`;
-  viewer.classList.toggle('zoomed', view.scale > 1);
+  stage.style.transform = `translate(${view.tx}px, ${view.ty}px) scale(${view.scale})`;
+  viewer.classList.toggle('zoomed', view.scale > 1 && !crop);
+  drawCrop();  // 手柄要保持恒定屏幕尺寸，缩放后必须重画
 }
 
 function resetView() {
@@ -242,11 +296,13 @@ function resetView() {
 }
 
 function showTab(tab) {
+  if (crop && crop.side !== tab) crop = null;  // 切走就退出框选，避免改的是另一面的框
   view.tab = tab;
   for (const el of $('tabs').querySelectorAll('.tab')) {
     el.classList.toggle('active', el.dataset.tab === tab);
   }
-  refreshViewer();
+  // 走完整的 render：切 tab 会改变侧栏（复印件预览上没有框可调，框选栏该收起）
+  render(lastState);
 }
 
 function refreshViewer() {
@@ -257,21 +313,22 @@ function refreshViewer() {
       viewImg.src = src;
       resetView();
     }
-    viewImg.hidden = false;
+    stage.hidden = false;
     $('view-placeholder').hidden = true;
   } else {
-    viewImg.hidden = true;
+    stage.hidden = true;
     viewImg.dataset.src = '';
     $('view-placeholder').textContent = tabEmpty(view.tab);
     $('view-placeholder').hidden = false;
     resetView();
   }
+  drawCrop();
 }
 
 /* 缩放：触摸板捏合在 macOS/Chrome 上映射为 ctrlKey 的 wheel 事件 */
 viewer.addEventListener('wheel', (e) => {
   e.preventDefault(); // 阻止页面级缩放/回弹
-  if (viewImg.hidden) return;
+  if (stage.hidden) return;
   const rect = viewer.getBoundingClientRect();
   if (e.ctrlKey || e.metaKey) {
     const cx = e.clientX - rect.left - rect.width / 2;
@@ -301,7 +358,7 @@ function _clampPan(rect) {
 
 let drag = null;
 viewer.addEventListener('pointerdown', (e) => {
-  if (view.scale <= 1 || viewImg.hidden) return;
+  if (view.scale <= 1 || stage.hidden || crop) return;
   drag = { x: e.clientX, y: e.clientY };
   viewer.setPointerCapture(e.pointerId);
   viewer.classList.add('dragging');
@@ -324,10 +381,199 @@ $('tabs').addEventListener('click', (e) => {
   if (el) showTab(el.dataset.tab);
 });
 
+/* ---------- 手动框选 ---------- */
+
+const MARGIN_PX = Math.round((12 / 25.4) * 300);  // 与 imaging.MARGIN_MM 一致
+const HANDLE_PX = 9;    // 手柄屏幕半径（缩放时保持恒定屏幕尺寸）
+const MIN_SIDE = 40;    // 框的最小边长，原图像素
+const ARM_PX = 34;      // 旋转手柄到框顶边的距离
+
+/* 屏幕坐标 y 向下，正角为顺时针——与 SVG rotate() 和 OpenCV RotatedRect 的
+   w 边方向角三者一致，所以框可以直接用原图坐标画，不需要任何符号换算 */
+function rot(x, y, deg) {
+  const a = (deg * Math.PI) / 180;
+  const c = Math.cos(a), s = Math.sin(a);
+  return { x: x * c - y * s, y: x * s + y * c };
+}
+
+/* 服务端 quad = cv2.boxPoints(rect)：|p0p1| 是 h，p1→p2 的方向角就是 angle */
+function rectFromQuad(quad) {
+  const [p0, p1, p2] = quad;
+  return {
+    cx: quad.reduce((sum, p) => sum + p[0], 0) / 4,
+    cy: quad.reduce((sum, p) => sum + p[1], 0) / 4,
+    w: Math.hypot(p2[0] - p1[0], p2[1] - p1[1]),
+    h: Math.hypot(p1[0] - p0[0], p1[1] - p0[1]),
+    angle: (Math.atan2(p2[1] - p1[1], p2[0] - p1[0]) * 180) / Math.PI,
+  };
+}
+
+function toRaw(e) {
+  const m = overlay.getScreenCTM().inverse();
+  return new DOMPoint(e.clientX, e.clientY).matrixTransform(m);
+}
+
+function unitsPerPixel() {
+  const box = overlay.getBoundingClientRect();
+  return box.width ? lastState[crop.side].raw_size[0] / box.width : 1;
+}
+
+function startCrop() {
+  const entry = lastState[view.tab];
+  if (!entry) return;
+  const [w, h] = entry.raw_size;
+  crop = {
+    side: view.tab,
+    // 识别失败时没有 quad，给一个居中的默认框让用户去拖
+    rect: entry.quad ? rectFromQuad(entry.quad)
+                     : { cx: w / 2, cy: h / 2, w: w * 0.5, h: h * 0.35, angle: 0 },
+  };
+  resetView();
+  render(lastState);
+}
+
+/* SVG 元素上 el.hidden 不反射到 DOM 属性（只写了个 JS 属性，display 仍是 none），
+   所以这里必须直接操作属性，不能像其它 HTML 元素那样用 .hidden */
+function setOverlayShown(shown) {
+  if (shown) overlay.removeAttribute('hidden');
+  else overlay.setAttribute('hidden', '');
+}
+
+function drawCrop() {
+  if (!crop || stage.hidden) { setOverlayShown(false); overlay.innerHTML = ''; return; }
+  const [rawW, rawH] = lastState[crop.side].raw_size;
+  overlay.setAttribute('viewBox', `0 0 ${rawW} ${rawH}`);
+  setOverlayShown(true);
+
+  const u = unitsPerPixel();
+  const { cx, cy, w, h, angle } = crop.rect;
+  const r = HANDLE_PX * u, arm = ARM_PX * u, sw = 2 * u;
+  const x = cx - w / 2, y = cy - h / 2;
+  const parts = [`<g transform="rotate(${angle} ${cx} ${cy})">`];
+  // 虚线圈示意实际会多带的 12mm 背景余量——框的语义是原件边界，不是最终裁剪边界
+  parts.push(`<rect class="margin" x="${x - MARGIN_PX}" y="${y - MARGIN_PX}" width="${w + 2 * MARGIN_PX}" height="${h + 2 * MARGIN_PX}" stroke-width="${1.5 * u}"/>`);
+  parts.push(`<rect class="body" data-role="move" x="${x}" y="${y}" width="${w}" height="${h}"/>`);
+  parts.push(`<rect class="box" x="${x}" y="${y}" width="${w}" height="${h}" stroke-width="${sw}"/>`);
+  parts.push(`<line class="arm" x1="${cx}" y1="${y}" x2="${cx}" y2="${y - arm}" stroke-width="${sw}"/>`);
+  parts.push(`<circle class="spin" data-role="rotate" cx="${cx}" cy="${y - arm}" r="${r}" stroke-width="${sw}"/>`);
+  for (const [sx, sy] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) {
+    parts.push(`<circle class="handle" data-role="corner" data-sx="${sx}" data-sy="${sy}" cx="${cx + (sx * w) / 2}" cy="${cy + (sy * h) / 2}" r="${r}" stroke-width="${sw}"/>`);
+  }
+  parts.push('</g>');
+  overlay.innerHTML = parts.join('');
+}
+
+let cropDrag = null;
+overlay.addEventListener('pointerdown', (e) => {
+  const role = e.target.dataset && e.target.dataset.role;
+  if (!crop || !role) return;
+  e.preventDefault();
+  e.stopPropagation();  // 别让 viewer 的平移逻辑抢走这次拖拽
+  overlay.setPointerCapture(e.pointerId);
+  const p = toRaw(e);
+  const r = crop.rect;
+  if (role === 'corner') {
+    // 拖角时对角固定：把指针换算到框的本地坐标系，用它与固定角算出新的宽高与中心
+    const sx = +e.target.dataset.sx, sy = +e.target.dataset.sy;
+    const off = rot((-sx * r.w) / 2, (-sy * r.h) / 2, r.angle);
+    cropDrag = { role, fx: r.cx + off.x, fy: r.cy + off.y };
+  } else {
+    cropDrag = { role, px: p.x, py: p.y, cx: r.cx, cy: r.cy };
+  }
+});
+
+overlay.addEventListener('pointermove', (e) => {
+  if (!cropDrag) return;
+  const p = toRaw(e);
+  const r = crop.rect;
+  if (cropDrag.role === 'move') {
+    r.cx = cropDrag.cx + (p.x - cropDrag.px);
+    r.cy = cropDrag.cy + (p.y - cropDrag.py);
+  } else if (cropDrag.role === 'rotate') {
+    r.angle = (Math.atan2(p.y - r.cy, p.x - r.cx) * 180) / Math.PI + 90;
+  } else {
+    const d = rot(p.x - cropDrag.fx, p.y - cropDrag.fy, -r.angle);
+    const w = Math.max(MIN_SIDE, Math.abs(d.x));
+    const h = Math.max(MIN_SIDE, Math.abs(d.y));
+    const c = rot((Math.sign(d.x) || 1) * w / 2, (Math.sign(d.y) || 1) * h / 2, r.angle);
+    r.w = w; r.h = h;
+    r.cx = cropDrag.fx + c.x;
+    r.cy = cropDrag.fy + c.y;
+  }
+  drawCrop();
+});
+
+const endCropDrag = () => { cropDrag = null; };
+overlay.addEventListener('pointerup', endCropDrag);
+overlay.addEventListener('pointercancel', endCropDrag);
+
+async function postState(url, body) {
+  const resp = await fetch(url, body
+    ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
+    : { method: 'POST' });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data.detail || `请求失败（HTTP ${resp.status}）`);
+  return data;
+}
+
+async function applyCrop() {
+  const { side, rect } = crop;
+  try {
+    const state = await postState(`/api/crop/${side}`, rect);
+    crop = null;
+    render(state);
+    setHint('已按手动框重新裁剪');
+  } catch (e) {
+    setHint(e.message, true);
+  }
+}
+
+async function restoreAuto() {
+  const side = crop ? crop.side : view.tab;
+  try {
+    const state = await postState(`/api/crop/${side}/auto`);
+    crop = null;
+    render(state);
+    setHint('已恢复自动识别的框选');
+  } catch (e) {
+    setHint(e.message, true);
+  }
+}
+
+/* ---------- 打印 ---------- */
+
+async function doPrint() {
+  const btn = $('btn-print');
+  btn.disabled = true;
+  btn.classList.add('busy');
+  setHint('正在提交打印任务…');
+  let message;
+  let failed = false;
+  try {
+    const result = await postState('/api/print', {
+      copies: Math.min(99, Math.max(1, Number($('copies').value) || 1)),
+      monochrome: $('mono').checked,
+      scaling: $('fit').checked ? 'fit' : 'none',
+      white_ground: whiteGround(),
+    });
+    message = `已发送到打印机（${result.copies} 份）`;
+  } catch (e) {
+    message = e.message;
+    failed = true;
+  } finally {
+    btn.classList.remove('busy');
+    // 提示必须在 render 之后设：render 会按状态重算 hint，写在它前面会被立刻盖掉
+    // ——打印失败时用户就看不到失败原因了
+    render(lastState);
+    setHint(message, failed);
+  }
+}
+
 /* ---------- 状态渲染 ---------- */
 
 function renderDevice(info) {
   deviceOk = !!(info.device && info.available);
+  canPrint = !!info.can_print;
   $('dev-name').textContent = info.device
     ? info.device.name + (info.device.location ? `（${info.device.location}）` : '')
     : '未选择';
@@ -350,7 +596,11 @@ function render(state) {
   list.forEach((side, i) => {
     const entry = state[side];
     const warn = $('tabwarn-' + side);
-    if (warn) warn.hidden = !entry || entry.detected;
+    if (warn) {
+      warn.hidden = !entry || (entry.detected && !entry.manual);
+      warn.textContent = entry && entry.manual ? ' ✎' : ' ⚠';
+      warn.title = entry && entry.manual ? '已手动调整框选' : '未识别到原件边缘';
+    }
     const btn = scanButtons[i];
     btn.hidden = false;
     btn.dataset.side = side;
@@ -367,7 +617,29 @@ function render(state) {
   const entries = list.map((side) => state[side]);
   const done = entries.every(Boolean);
   $('download').hidden = !done;
-  if (done) {
+  $('download').href = `/api/pdf?white=${whiteGround()}`;
+
+  // 框选：只对某一面的 tab 有意义，复印件预览上没有框可调
+  const side = list.includes(view.tab) ? view.tab : null;
+  const entry = side && state[side];
+  $('cropbar').hidden = !entry;
+  if (entry) {
+    $('btn-crop').textContent = crop ? '取消框选' : '调整框选';
+    $('btn-crop-apply').hidden = !crop;
+    $('btn-crop-auto').hidden = !entry.manual;
+    $('btn-crop').disabled = $('btn-crop-apply').disabled = scanning;
+  }
+  viewer.classList.toggle('cropping', !!crop);
+
+  // 打印：两面齐备且设备支持 IPP 才出现
+  $('printbar').hidden = !(done && canPrint);
+  $('fitwrap').hidden = !state.clipped;
+  $('clipnote').hidden = !state.clipped;
+  if (!state.clipped) $('fit').checked = false;
+  $('btn-print').disabled = scanning || !!crop;
+  if (crop) {
+    setHint('拖动四角改大小、顶部圆点旋转、框内拖动移动；虚线是会额外带上的 12mm 背景余量');
+  } else if (done) {
     const bad = entries.some((entry) => !entry.detected);
     if (!bad) setHint('完成！可以下载 PDF，也可以重扫');
     else if (state.mode === 'single') {
@@ -386,7 +658,7 @@ function render(state) {
 }
 
 async function scan(side) {
-  if (scanning) return;
+  if (scanning || !sides().includes(side)) return;  // 当前模式没有这一面
   scanning = true;
   const btn = scanButtons[sides().indexOf(side)];
   scanButtons.forEach((b) => { b.disabled = true; });
@@ -400,6 +672,7 @@ async function scan(side) {
     }
     const state = await resp.json();
     scanning = false;
+    crop = null;
     render(state);
     // 扫完自动切到最新内容：各面齐备 → 复印件，否则刚扫的那面
     showTab(sides().every((s) => state[s]) ? 'composite' : side);
@@ -487,8 +760,19 @@ $('modebar').addEventListener('click', async (e) => {
 $('btn-reset').addEventListener('click', async () => {
   if (scanning) return;
   const state = await (await fetch('/api/reset', { method: 'POST' })).json();
+  crop = null;
   render(state);
   showTab(sides()[0]);
+});
+
+$('btn-crop').addEventListener('click', () => (crop ? (crop = null, render(lastState)) : startCrop()));
+$('btn-crop-apply').addEventListener('click', applyCrop);
+$('btn-crop-auto').addEventListener('click', restoreAuto);
+$('btn-print').addEventListener('click', doPrint);
+$('white').addEventListener('change', () => {
+  // 白底是页面级选项：预览、PDF、打印三处一起变，保持所见即所得
+  viewImg.dataset.src = '';
+  render(lastState);
 });
 $('btn-dev').addEventListener('click', openPicker);
 $('btn-refresh').addEventListener('click', openPicker);

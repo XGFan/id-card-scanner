@@ -26,7 +26,7 @@ from fastapi.responses import FileResponse, Response
 from PIL import Image
 from pydantic import BaseModel
 
-from . import config, devices, escl, imaging, pdfgen, settings
+from . import config, devices, escl, imaging, ipp, pdfgen, settings
 
 app = FastAPI(title="证件扫描")
 
@@ -37,6 +37,10 @@ DEFAULT_MODE = "duplex"
 _mode = DEFAULT_MODE
 
 _scan_lock = asyncio.Lock()
+# 打印不占扫描锁：扫描和打印是设备上两个独立子系统，共用锁只会造成
+# 「扫描中不能打印」这种没必要的限制。这把锁只防连点重复出纸——
+# 打印是不可撤销的物理动作，和扫描、下载 PDF 完全不是一个性质。
+_print_lock = asyncio.Lock()
 # side -> {"jpeg": bytes, "detected": bool, "bg": (r, g, b), "ts": float}
 _sides: dict[str, dict] = {}
 
@@ -59,6 +63,23 @@ class ModeIn(BaseModel):
     mode: str
 
 
+class RectIn(BaseModel):
+    """手动框选：原始扫描图坐标下的可旋转矩形，语义是原件边界（不含裁剪余量）。"""
+
+    cx: float
+    cy: float
+    w: float
+    h: float
+    angle: float = 0.0
+
+
+class PrintIn(BaseModel):
+    copies: int = 1
+    monochrome: bool = False
+    scaling: str = "none"  # none = 真 1:1；fit = 让打印机缩进可打区
+    white_ground: bool = False
+
+
 class DeviceIn(BaseModel):
     url: str
     name: str = ""
@@ -77,11 +98,22 @@ async def healthz() -> dict:
     return {"ok": True}
 
 
+def _ipp_url() -> str | None:
+    """打印端点：显式 IPP_URL 优先，否则由扫描仪地址推导（同一台一体机）。"""
+    if config.IPP_URL:
+        return config.IPP_URL
+    return ipp.derive_url(_device["url"]) if _device else None
+
+
 @app.get("/api/device")
 async def get_device() -> dict:
     if _device is None:
-        return {"device": None, "available": False}
-    return {"device": _device, "available": await devices.is_available(_device["url"])}
+        return {"device": None, "available": False, "can_print": False}
+    # 并发探测：扫描仪走 eSCL/8080，打印机走 IPP/631，同一台机器两个子系统
+    available, can_print = await asyncio.gather(
+        devices.is_available(_device["url"]), ipp.is_available(_ipp_url())
+    )
+    return {"device": _device, "available": available, "can_print": can_print}
 
 
 @app.get("/api/devices/discover")
@@ -96,7 +128,10 @@ async def set_device(body: DeviceIn) -> dict:
         raise HTTPException(422, "设备地址必须是 http(s) URL")
     _device = body.model_dump()
     settings.save({**settings.load(), "device": _device})
-    return {"device": _device, "available": await devices.is_available(_device["url"])}
+    available, can_print = await asyncio.gather(
+        devices.is_available(_device["url"]), ipp.is_available(_ipp_url())
+    )
+    return {"device": _device, "available": available, "can_print": can_print}
 
 
 @app.post("/api/mode")
@@ -130,8 +165,7 @@ async def scan(side: str) -> dict:
     return _state()
 
 
-PREVIEW_W = 900  # 框选预览图宽度（原图 2550px 降采样，省传输）
-_BOX_COLOR = (89, 199, 52)  # BGR，同前端主题绿 #34c759
+PREVIEW_W = 900  # 预览图宽度（原图 2550px 降采样，省传输）
 
 
 def _max_area_cm2() -> float | None:
@@ -139,20 +173,32 @@ def _max_area_cm2() -> float | None:
     return None if _mode == "single" else imaging.A5_CM2 * 1.10
 
 
-def _process(raw_jpeg: bytes, max_area_cm2: float | None) -> dict:
+def _process(
+    raw_jpeg: bytes,
+    max_area_cm2: float | None,
+    rect: cv2.typing.RotatedRect | None = None,
+) -> dict:
+    """裁剪一面。rect 为 None 走自动找边，否则按用户手动框裁（同一套下游）。"""
     array = np.frombuffer(raw_jpeg, dtype=np.uint8)
     bgr = cv2.imdecode(array, cv2.IMREAD_COLOR)
     if bgr is None:
         raise HTTPException(502, "扫描图像解码失败")
-    result = imaging.detect_card(bgr, config.SCAN_DPI, max_area_cm2)
+    result = (
+        imaging.crop_with_rect(bgr, rect, config.SCAN_DPI)
+        if rect is not None
+        else imaging.detect_card(bgr, config.SCAN_DPI, max_area_cm2)
+    )
     ok, encoded = cv2.imencode(".jpg", result.image, [cv2.IMWRITE_JPEG_QUALITY, 92])
     if not ok:
         raise HTTPException(500, "图像编码失败")
     b, g, r = result.bg_color  # OpenCV 是 BGR，Pillow 用 RGB
     return {
         "jpeg": encoded.tobytes(),
-        "preview": _make_preview(bgr, result.quad),
+        "preview": _make_preview(bgr),
         "detected": result.detected,
+        "manual": rect is not None,
+        "size": (result.image.shape[1], result.image.shape[0]),  # 供打印裁切提示用
+        "raw_size": (bgr.shape[1], bgr.shape[0]),  # 前端换算框选坐标用
         "bg": (r, g, b),
         "quad": result.quad,
         "coverage": result.coverage,  # 占原图比例：判定「整幅」，决定要不要合成背景
@@ -204,23 +250,60 @@ def _page_background(entry: dict) -> Image.Image | None:
     return Image.fromarray(cv2.cvtColor(bg_bgr, cv2.COLOR_BGR2RGB))
 
 
-def _make_preview(bgr: np.ndarray, quad: np.ndarray | None) -> bytes:
-    """原始扫描图的框选预览：降采样 + 绿色边界框。
+def _make_preview(bgr: np.ndarray) -> bytes:
+    """原始扫描图的降采样预览，**不烧任何框**。
 
-    不压暗框外区域：预览必须呈现真实的扫描背景色，否则用户会拿被压暗的
-    预览当参照，误以为复印件页的底色「变白了」（2026-07-05 实际发生过）。
+    框由前端按 /api/state 里的 quad 画成可拖拽的交互层——服务端再烧一个静态框
+    就会和交互框在屏幕上打架。另外预览绝不压暗框外区域：用户会拿它当真实扫描
+    背景的参照，压暗过的预览让 224 的正确底色被误报为「纯白」（迭代 7 教训）。
     """
     scale = PREVIEW_W / bgr.shape[1]
     small = cv2.resize(
         bgr, (PREVIEW_W, round(bgr.shape[0] * scale)), interpolation=cv2.INTER_AREA
     )
-    if quad is not None:
-        pts = (quad * scale).astype(np.int32)
-        cv2.polylines(small, [pts], True, _BOX_COLOR, 4, cv2.LINE_AA)
     ok, buf = cv2.imencode(".jpg", small, [cv2.IMWRITE_JPEG_QUALITY, 85])
     if not ok:
         raise HTTPException(500, "预览编码失败")
     return buf.tobytes()
+
+
+def _rect_from(body: RectIn, entry: dict) -> cv2.typing.RotatedRect:
+    width, height = entry["raw_size"]
+    if body.w <= 0 or body.h <= 0:
+        raise HTTPException(422, "框选的宽高必须为正数")
+    # 框心必须落在图内；框可以略微超出边界（贴边原件很正常），由 _clamp_margin 兜住
+    if not (0 <= body.cx <= width and 0 <= body.cy <= height):
+        raise HTTPException(422, "框选中心超出了扫描图范围")
+    return ((body.cx, body.cy), (body.w, body.h), body.angle)
+
+
+@app.post("/api/crop/{side}")
+async def crop(side: str, body: RectIn) -> dict:
+    """按手动框重裁某一面。用内存里的原始扫描图，不重新扫描。"""
+    return await _recrop(side, lambda entry: _rect_from(body, entry))
+
+
+@app.post("/api/crop/{side}/auto")
+async def crop_auto(side: str) -> dict:
+    """放弃手动框，重跑自动找边。手工框歪了要有退路。"""
+    return await _recrop(side, lambda entry: None)
+
+
+async def _recrop(side: str, make_rect) -> dict:
+    if side not in MODES[_mode]:
+        raise HTTPException(404, f"当前模式下没有「{side}」这一面")
+    if _scan_lock.locked():
+        raise HTTPException(409, "正在扫描中，请等待当前扫描完成")
+    # 与扫描共用锁：重裁不碰打印机，但要写 _sides，共用能免掉与 scan/reset 的竞态
+    async with _scan_lock:
+        entry = _sides.get(side)
+        if entry is None:
+            raise HTTPException(404, "这一面还没有扫描")
+        rect = make_rect(entry)
+        fresh = await asyncio.to_thread(_process, entry["raw"], _max_area_cm2(), rect)
+        fresh["ts"] = time.time()
+        _sides[side] = fresh
+    return _state()
 
 
 @app.get("/api/image/{side}")
@@ -237,7 +320,7 @@ async def image(side: str) -> Response:
 
 @app.get("/api/preview/{side}")
 async def preview(side: str) -> Response:
-    """原始扫描图 + 自动框选效果，页面上的主预览。"""
+    """原始扫描图（无框），页面上的主预览；框由前端按 state 里的 quad 画。"""
     entry = _sides.get(side)
     if entry is None:
         raise HTTPException(404, "这一面还没有扫描")
@@ -249,20 +332,14 @@ async def preview(side: str) -> Response:
 
 
 @app.get("/api/composite")
-async def composite() -> Response:
+async def composite(white: bool = False) -> Response:
     """复印件页的图片预览（与 PDF 同源画布），供前端 tab 内统一缩放查看。"""
     entries = _entries()
     if entries is None:
         raise HTTPException(409, _incomplete_message())
 
     def build() -> bytes:
-        canvas = pdfgen.compose_canvas(
-            _images(entries),
-            config.SCAN_DPI,
-            bg_color=_bg_color(entries[0]),
-            background=_page_background(entries[0]),
-            margins_px=_margins_px(entries),
-        )
+        canvas = _canvas(entries, white)
         canvas.thumbnail((1400, 1980), Image.LANCZOS)  # 降采样省传输
         buf = io.BytesIO()
         canvas.save(buf, "JPEG", quality=85)
@@ -277,19 +354,15 @@ async def composite() -> Response:
 
 
 @app.get("/api/pdf")
-async def pdf() -> Response:
+async def pdf(white: bool = False) -> Response:
     entries = _entries()
     if entries is None:
         raise HTTPException(409, _incomplete_message())
 
     def build() -> bytes:
-        return pdfgen.compose_pdf(
-            _images(entries),
-            config.SCAN_DPI,
-            bg_color=_bg_color(entries[0]),
-            background=_page_background(entries[0]),
-            margins_px=_margins_px(entries),
-        )
+        buf = io.BytesIO()
+        _canvas(entries, white).save(buf, "PDF", resolution=float(pdfgen.CANVAS_DPI))
+        return buf.getvalue()
 
     data = await asyncio.to_thread(build)
     filename = f"证件-{datetime.now():%Y%m%d-%H%M}.pdf"
@@ -316,8 +389,53 @@ async def state() -> dict:
     return _state()
 
 
-def _images(entries: list[dict]) -> list[Image.Image]:
-    return [Image.open(io.BytesIO(e["jpeg"])).convert("RGB") for e in entries]
+def _canvas(entries: list[dict], white_ground: bool) -> Image.Image:
+    """复印件页画布。预览、PDF、打印三个出口共用，保证所见即所得。"""
+    return pdfgen.compose_canvas(
+        [Image.open(io.BytesIO(e["jpeg"])).convert("RGB") for e in entries],
+        config.SCAN_DPI,
+        bg_color=_bg_color(entries[0]),
+        background=_page_background(entries[0]),
+        margins_px=_margins_px(entries),
+        white_ground=white_ground,
+    )
+
+
+@app.post("/api/print")
+async def print_page(body: PrintIn) -> dict:
+    """把复印件页发给同一台一体机打印（IPP 直打 image/jpeg，见 ADR 0002）。"""
+    entries = _entries()
+    if entries is None:
+        raise HTTPException(409, _incomplete_message())
+    url = _ipp_url()
+    if url is None:
+        raise HTTPException(409, "尚未选择设备，无法打印")
+    if _print_lock.locked():
+        raise HTTPException(409, "正在提交打印任务，请稍候")
+
+    def build() -> bytes:
+        buf = io.BytesIO()
+        # dpi 写进 JFIF density：print-scaling=none 下打印机据此定自然尺寸，
+        # 1:1 就靠这一条（真机已验证，见 ADR 0002）
+        _canvas(entries, body.white_ground).save(
+            buf, "JPEG", quality=92, dpi=(pdfgen.CANVAS_DPI, pdfgen.CANVAS_DPI)
+        )
+        return buf.getvalue()
+
+    async with _print_lock:
+        jpeg = await asyncio.to_thread(build)
+        try:
+            job = await ipp.print_jpeg(
+                url,
+                jpeg,
+                job_name=f"证件-{datetime.now():%Y%m%d-%H%M}",
+                copies=body.copies,
+                monochrome=body.monochrome,
+                scaling=body.scaling,
+            )
+        except ipp.PrintError as exc:
+            raise HTTPException(502, str(exc)) from exc
+    return {"job": job, "copies": body.copies}
 
 
 def _incomplete_message() -> str:
@@ -329,8 +447,24 @@ def _incomplete_message() -> str:
 
 
 def _state() -> dict:
-    state: dict = {"mode": _mode}
+    state: dict = {"mode": _mode, "preview_w": PREVIEW_W}
+    entries = []
     for side in MODES[_mode]:
         entry = _sides.get(side)
-        state[side] = {"detected": entry["detected"], "ts": entry["ts"]} if entry else None
+        state[side] = (
+            {
+                "detected": entry["detected"],
+                "manual": entry["manual"],
+                "ts": entry["ts"],
+                "raw_size": entry["raw_size"],
+                # 原始扫描图坐标下的框；前端按 raw_size / preview_w 换算后画交互层
+                "quad": entry["quad"].tolist() if entry["quad"] is not None else None,
+            }
+            if entry
+            else None
+        )
+        entries.append(entry)
+    state["clipped"] = bool(entries) and all(entries) and pdfgen.exceeds_print_area(
+        [e["size"] for e in entries], config.SCAN_DPI, _margins_px(entries)
+    )
     return state

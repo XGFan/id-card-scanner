@@ -1,0 +1,114 @@
+"""前端 E2E：重点覆盖框选的坐标换算。
+
+为什么是这条链路：预览 900px ↔ 原图 2550px ↔ 可旋转矩形的角度，这套换算错了
+不会报任何错，只会产出一张裁歪的复印件，用户未必立刻发现。模式切换和打印面板
+都是「错了立刻看得见」的，顺带覆盖即可。
+"""
+
+from __future__ import annotations
+
+import json
+
+RECT = {"cx": 1200, "cy": 1500, "w": 900, "h": 560, "angle": 20}
+
+
+def _scan(page, side: str) -> None:
+    page.evaluate(f"() => scan({json.dumps(side)})")
+    page.wait_for_function(f"() => lastState[{json.dumps(side)}] && !scanning")
+
+
+def test_mode_switch_rebuilds_tabs_and_buttons(page):
+    assert page.eval_on_selector_all("#tabs .tab", "els => els.map(e => e.dataset.tab)") == [
+        "front",
+        "back",
+        "composite",
+    ]
+    page.once("dialog", lambda dialog: dialog.accept())
+    page.click('#modebar .tab[data-mode="single"]')
+    page.wait_for_function("() => lastState.mode === 'single'")
+    assert page.eval_on_selector_all("#tabs .tab", "els => els.map(e => e.dataset.tab)") == [
+        "single",
+        "composite",
+    ]
+    labels = page.eval_on_selector_all(
+        ".actions button:not([hidden]) .label", "els => els.map(e => e.textContent)"
+    )
+    assert labels == ["开始扫描"]
+
+
+def test_manual_selection_round_trips_through_the_server(page):
+    """前端画的框 == 服务端裁的框：这是整条链路唯一会静默出错的地方。"""
+    _scan(page, "front")
+    page.click('#tabs .tab[data-tab="front"]')
+    page.click("#btn-crop")
+
+    page.evaluate(f"() => {{ crop.rect = {json.dumps(RECT)}; drawCrop(); }}")
+    page.evaluate("() => applyCrop()")
+    page.wait_for_function("() => lastState.front.manual === true")
+
+    back = page.evaluate("() => rectFromQuad(lastState.front.quad)")
+    for key, expected in RECT.items():
+        assert abs(back[key] - expected) < 0.5, f"{key} 没有往返回来：{back[key]}"
+
+
+def test_corner_drag_keeps_opposite_corner_fixed(page):
+    """旋转框拖角时对角必须钉死——算错了框会整体漂移，用户只会看到裁偏。"""
+    _scan(page, "front")
+    page.click('#tabs .tab[data-tab="front"]')
+    page.click("#btn-crop")
+    page.evaluate(f"() => {{ crop.rect = {json.dumps(RECT)}; drawCrop(); }}")
+
+    corner = page.locator('#view-overlay [data-role="corner"][data-sx="1"][data-sy="1"]')
+    box = corner.bounding_box()
+    start = (box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+
+    opposite = "(r) => { const a = r.angle * Math.PI / 180, c = Math.cos(a), s = Math.sin(a); return { x: r.cx - r.w / 2 * c + r.h / 2 * s, y: r.cy - r.w / 2 * s - r.h / 2 * c }; }"
+    before = page.evaluate(f"() => ({opposite})(crop.rect)")
+
+    page.mouse.move(*start)
+    page.mouse.down()
+    page.mouse.move(start[0] + 60, start[1] + 30, steps=5)
+    page.mouse.up()
+
+    after = page.evaluate(f"() => ({opposite})(crop.rect)")
+    rect = page.evaluate("() => crop.rect")
+    assert rect["w"] > RECT["w"] and rect["h"] > RECT["h"]
+    assert abs(rect["angle"] - RECT["angle"]) < 1e-6
+    assert abs(after["x"] - before["x"]) < 1.0 and abs(after["y"] - before["y"]) < 1.0
+
+
+def test_restore_auto_clears_manual_flag(page):
+    _scan(page, "front")
+    page.click('#tabs .tab[data-tab="front"]')
+    page.click("#btn-crop")
+    page.evaluate(f"() => {{ crop.rect = {json.dumps(RECT)}; drawCrop(); }}")
+    page.evaluate("() => applyCrop()")
+    page.wait_for_function("() => lastState.front.manual === true")
+
+    page.click("#btn-crop-auto")
+    page.wait_for_function("() => lastState.front.manual === false")
+
+
+def test_print_panel_sends_chosen_options(page, printed):
+    _scan(page, "front")
+    _scan(page, "back")
+    page.wait_for_selector("#printbar:not([hidden])")
+
+    page.fill("#copies", "3")
+    page.check("#mono")
+    page.check("#white")
+    page.click("#btn-print")
+    page.wait_for_function("() => document.getElementById('hint').textContent.includes('已发送')")
+
+    assert printed and printed[0]["copies"] == 3
+    assert printed[0]["monochrome"] is True
+    assert printed[0]["scaling"] == "none"  # 默认真 1:1
+
+
+def test_white_ground_reaches_preview_and_pdf_links(page):
+    _scan(page, "front")
+    _scan(page, "back")
+    page.check("#white")
+    page.click('#tabs .tab[data-tab="composite"]')
+    page.wait_for_function("() => viewImg.dataset.src.includes('white=true')")
+    assert "white=true" in page.get_attribute("#download", "href")

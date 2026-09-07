@@ -15,8 +15,12 @@ def _fake_platen_jpeg() -> bytes:
     return buf.tobytes()
 
 
+printed: list[dict] = []
+
+
 @pytest.fixture()
 def client(monkeypatch):
+    printed.clear()
     main._sides.clear()
     main._mode = main.DEFAULT_MODE
     main._device = {"name": "测试扫描仪", "url": "http://fake-printer:8080"}
@@ -27,8 +31,14 @@ def client(monkeypatch):
     async def fake_available(url: str) -> bool:
         return True
 
+    async def fake_print(url, jpeg, **kwargs):
+        printed.append({"url": url, "jpeg": jpeg, **kwargs})
+        return 42
+
     monkeypatch.setattr(main.escl, "scan_jpeg", fake_scan)
     monkeypatch.setattr(main.devices, "is_available", fake_available)
+    monkeypatch.setattr(main.ipp, "is_available", fake_available)
+    monkeypatch.setattr(main.ipp, "print_jpeg", fake_print)
     monkeypatch.setattr(main.settings, "save", lambda data: None)
     return TestClient(main.app)
 
@@ -63,11 +73,9 @@ def test_full_flow(client):
     assert composite.headers["content-type"] == "image/jpeg"
     assert composite.content.startswith(b"\xff\xd8")
 
-    assert client.post("/api/reset").json() == {
-        "mode": "duplex",
-        "front": None,
-        "back": None,
-    }
+    state = client.post("/api/reset").json()
+    assert state["mode"] == "duplex"
+    assert state["front"] is None and state["back"] is None
 
 
 def test_single_mode_needs_only_one_scan(client):
@@ -89,7 +97,9 @@ def test_switching_mode_clears_scanned_sides(client):
     assert client.get("/api/state").json()["front"] is not None
 
     client.post("/api/mode", json={"mode": "single"})
-    assert client.get("/api/state").json() == {"mode": "single", "single": None}
+    state = client.get("/api/state").json()
+    assert state["mode"] == "single" and state["single"] is None
+    assert "front" not in state and "back" not in state
 
     # 切回来同样是空的，不会把上一轮的正面翻出来
     client.post("/api/mode", json={"mode": "duplex"})
@@ -104,6 +114,122 @@ def test_full_page_original_falls_back_to_white_ground(client):
 
 def test_unknown_mode_rejected(client):
     assert client.post("/api/mode", json={"mode": "triplex"}).status_code == 422
+
+
+def test_manual_crop_reuses_raw_without_rescanning(client):
+    client.post("/api/scan/front")
+    scans = len(main._sides["front"]["raw"])
+
+    resp = client.post(
+        "/api/crop/front", json={"cx": 1200, "cy": 1500, "w": 900, "h": 560, "angle": 8}
+    )
+    assert resp.status_code == 200
+    front = resp.json()["front"]
+    assert front["manual"] is True
+    assert front["detected"] is True
+    # 原始扫描图没动过，说明没有重新扫描
+    assert len(main._sides["front"]["raw"]) == scans
+
+    # 手动框的语义是原件边界：裁出来还要外扩 12mm 余量，所以比框大
+    assert main._sides["front"]["size"][0] > 900
+
+
+def test_crop_auto_restores_detection(client):
+    client.post("/api/scan/front")
+    client.post("/api/crop/front", json={"cx": 1200, "cy": 1500, "w": 900, "h": 560})
+    assert client.get("/api/state").json()["front"]["manual"] is True
+
+    resp = client.post("/api/crop/front/auto")
+    assert resp.status_code == 200
+    assert resp.json()["front"]["manual"] is False
+
+
+def test_crop_rejects_bad_rect(client):
+    client.post("/api/scan/front")
+    assert client.post(
+        "/api/crop/front", json={"cx": 100, "cy": 100, "w": 0, "h": 100}
+    ).status_code == 422
+    assert client.post(
+        "/api/crop/front", json={"cx": 99999, "cy": 100, "w": 10, "h": 10}
+    ).status_code == 422
+
+
+def test_crop_404_before_scan(client):
+    assert client.post(
+        "/api/crop/front", json={"cx": 100, "cy": 100, "w": 10, "h": 10}
+    ).status_code == 404
+
+
+def test_state_exposes_quad_for_frontend_overlay(client):
+    client.post("/api/scan/front")
+    state = client.get("/api/state").json()
+    assert state["preview_w"] == main.PREVIEW_W
+    assert state["front"]["raw_size"] == [2550, 3508]
+    quad = state["front"]["quad"]
+    assert len(quad) == 4 and len(quad[0]) == 2
+
+
+def test_preview_has_no_burned_in_box(client):
+    # 框由前端画；服务端再烧一个静态框会和交互框打架
+    client.post("/api/scan/front")
+    import cv2
+    import numpy as np
+
+    preview = client.get("/api/preview/front").content
+    img = cv2.imdecode(np.frombuffer(preview, np.uint8), cv2.IMREAD_COLOR)
+    b, g, r = cv2.split(img)
+    green = ((g > 150) & (b < 120) & (r < 120)).sum()
+    assert green == 0
+
+
+def test_print_sends_canvas_to_printer(client):
+    client.post("/api/scan/front")
+    client.post("/api/scan/back")
+
+    resp = client.post("/api/print", json={"copies": 3, "monochrome": True})
+    assert resp.status_code == 200
+    assert resp.json() == {"job": 42, "copies": 3}
+
+    job = printed[0]
+    assert job["url"] == "http://fake-printer:631/ipp/print"
+    assert job["copies"] == 3 and job["monochrome"] is True
+    assert job["scaling"] == "none"  # 默认真 1:1
+    assert job["jpeg"].startswith(b"\xff\xd8")
+
+
+def test_print_requires_all_sides(client):
+    client.post("/api/scan/front")
+    assert client.post("/api/print", json={}).status_code == 409
+    assert not printed
+
+
+def test_print_surfaces_device_error(client, monkeypatch):
+    client.post("/api/scan/front")
+    client.post("/api/scan/back")
+
+    async def failing(url, jpeg, **kwargs):
+        raise main.ipp.PrintError("打印机当前无法打印：缺纸")
+
+    monkeypatch.setattr(main.ipp, "print_jpeg", failing)
+    resp = client.post("/api/print", json={})
+    assert resp.status_code == 502
+    assert "缺纸" in resp.json()["detail"]
+
+
+def test_white_ground_lightens_page(client):
+    client.post("/api/scan/front")
+    client.post("/api/scan/back")
+
+    import cv2
+    import numpy as np
+
+    def corner(white: bool) -> int:
+        data = client.get(f"/api/composite?white={str(white).lower()}").content
+        img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+        return int(img[5, 5].mean())
+
+    assert corner(False) < 250
+    assert corner(True) > 250
 
 
 def test_healthz(client):
@@ -162,7 +288,22 @@ def test_single_mode_allows_originals_larger_than_a5(client, monkeypatch):
 
 def test_get_device_none(client):
     main._device = None
-    assert client.get("/api/device").json() == {"device": None, "available": False}
+    assert client.get("/api/device").json() == {
+        "device": None,
+        "available": False,
+        "can_print": False,
+    }
+
+
+def test_device_reports_print_capability(client):
+    assert client.get("/api/device").json()["can_print"] is True
+
+
+def test_ipp_url_derived_from_scanner(client, monkeypatch):
+    # 扫描仪走 8080，打印机走同一主机的 631；IPP_URL 显式覆盖优先
+    assert main._ipp_url() == "http://fake-printer:631/ipp/print"
+    monkeypatch.setattr(main.config, "IPP_URL", "http://other:631/ipp/print")
+    assert main._ipp_url() == "http://other:631/ipp/print"
 
 
 def test_set_device_and_get(client):

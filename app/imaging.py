@@ -76,6 +76,30 @@ def detect_card(
     return DetectResult(bgr, False, _estimate_bg(bgr, None, dpi))
 
 
+def crop_with_rect(
+    bgr: np.ndarray, rect: cv2.typing.RotatedRect, dpi: int
+) -> DetectResult:
+    """按用户手动指定的框裁剪，走与自动找边完全相同的下游。
+
+    rect 的语义和 detect_card 找到的框一致——**原件本身的边界，不含裁剪余量**，
+    余量由这里统一外扩。两条路径同语义，复印观感成立的前提（余量足够大、接缝
+    落在光晕外的平坦区）对手动框同样有效；若让用户直接框「最终裁剪边界」，
+    他只要框紧一点，接缝就会落回卡片周围的反光光晕上（迭代 8-10 的老问题）。
+    """
+    image_area = float(bgr.shape[0] * bgr.shape[1])
+    margin = _clamp_margin(rect, bgr.shape, dpi)
+    expanded = _expand(rect, margin)
+    (_, _), (w, h), _ = rect
+    return DetectResult(
+        _warp(bgr, expanded),
+        True,
+        _estimate_bg(bgr, expanded, dpi),
+        quad=cv2.boxPoints(rect),
+        margin_mm=margin / dpi * 25.4,
+        coverage=w * h / image_area,
+    )
+
+
 def _clamp_margin(rect: cv2.typing.RotatedRect, shape: tuple, dpi: int) -> float:
     """余量按证件到图像边界的距离收缩，且不伸入玻璃板边缘的白色校准带。
 
