@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import math
 import os
 import time
 from datetime import datetime
@@ -268,9 +269,22 @@ def _make_preview(bgr: np.ndarray) -> bytes:
 
 
 def _rect_from(body: RectIn, entry: dict) -> cv2.typing.RotatedRect:
+    """把请求里的矩形校验成 RotatedRect。
+
+    宽高**必须**卡上限：它直接决定 imaging._warp 里输出图像的分配尺寸，不限制的话
+    一个 w=30000 的请求就能让服务分配几个 GB，把 768Mi 的 Pod 送去 OOM。
+    上限取原图尺寸的 2 倍——贴边原件的框略微超出边界是正常的，再大就没有意义了。
+    """
     width, height = entry["raw_size"]
+    if not all(
+        math.isfinite(value)
+        for value in (body.cx, body.cy, body.w, body.h, body.angle)
+    ):
+        raise HTTPException(422, "框选参数必须是有限数值")
     if body.w <= 0 or body.h <= 0:
         raise HTTPException(422, "框选的宽高必须为正数")
+    if body.w > 2 * width or body.h > 2 * height:
+        raise HTTPException(422, "框选大小超出了扫描图的合理范围")
     # 框心必须落在图内；框可以略微超出边界（贴边原件很正常），由 _clamp_margin 兜住
     if not (0 <= body.cx <= width and 0 <= body.cy <= height):
         raise HTTPException(422, "框选中心超出了扫描图范围")

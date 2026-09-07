@@ -144,14 +144,28 @@ def test_crop_auto_restores_detection(client):
     assert resp.json()["front"]["manual"] is False
 
 
-def test_crop_rejects_bad_rect(client):
+@pytest.mark.parametrize(
+    "rect",
+    [
+        {"cx": 100, "cy": 100, "w": 0, "h": 100},          # 非正宽高
+        {"cx": 99999, "cy": 100, "w": 10, "h": 10},        # 框心出界
+        # 巨大的框会直接变成 _warp 的输出分配尺寸，是最实际的一条 OOM 路径
+        {"cx": 1200, "cy": 1500, "w": 30000, "h": 30000},
+    ],
+)
+def test_crop_rejects_bad_rect(client, rect):
     client.post("/api/scan/front")
-    assert client.post(
-        "/api/crop/front", json={"cx": 100, "cy": 100, "w": 0, "h": 100}
-    ).status_code == 422
-    assert client.post(
-        "/api/crop/front", json={"cx": 99999, "cy": 100, "w": 10, "h": 10}
-    ).status_code == 422
+    assert client.post("/api/crop/front", json=rect).status_code == 422
+
+
+@pytest.mark.parametrize("bad", [float("inf"), float("nan")])
+def test_rect_rejects_non_finite(bad):
+    # 非有限值用标准 JSON 送不进来，但 float 字段理论上可由非标准 JSON 携带，
+    # 而 inf 会让 _warp 的尺寸计算直接抛 OverflowError，守卫留着
+    body = main.RectIn(cx=100, cy=100, w=bad, h=100)
+    with pytest.raises(main.HTTPException) as err:
+        main._rect_from(body, {"raw_size": (2550, 3508)})
+    assert err.value.status_code == 422
 
 
 def test_crop_404_before_scan(client):
