@@ -79,22 +79,6 @@ def compose_canvas(
     return _whiten(canvas, white_basis) if white_ground else canvas
 
 
-def compose_pdf(
-    images: Sequence[Image.Image],
-    scan_dpi: int,
-    bg_color: tuple[int, int, int] = WHITE,
-    background: Image.Image | None = None,
-    margins_px: Sequence[int] | None = None,
-    white_ground: bool = False,
-) -> bytes:
-    buf = io.BytesIO()
-    canvas = compose_canvas(
-        images, scan_dpi, bg_color, background, margins_px, white_ground
-    )
-    canvas.save(buf, "PDF", resolution=float(CANVAS_DPI))
-    return buf.getvalue()
-
-
 def exceeds_print_area(
     sizes: Sequence[tuple[int, int]],
     scan_dpi: int,

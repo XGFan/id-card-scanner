@@ -11,8 +11,22 @@ def _card(w=1012, h=638, color=(200, 60, 40)):
     return Image.new("RGB", (w, h), color)
 
 
+def _pdf(images, **kwargs) -> bytes:
+    """按生产路径出 PDF：main.pdf() 也是 compose_canvas 之后直接 save。
+
+    曾经有个 compose_pdf 包装，但生产早已不走它，参数又没跟着 compose_canvas
+    一起长（白点没转发下去），只剩测试在用——留着一个行为与生产静默分叉的
+    函数比没有更危险，已删除。
+    """
+    buf = io.BytesIO()
+    pdfgen.compose_canvas(images, 300, **kwargs).save(
+        buf, "PDF", resolution=float(pdfgen.CANVAS_DPI)
+    )
+    return buf.getvalue()
+
+
 def test_duplex_pdf_is_one_a4_page():
-    data = pdfgen.compose_pdf([_card(), _card()], 300)
+    data = _pdf([_card(), _card()])
     reader = PdfReader(io.BytesIO(data))
     assert len(reader.pages) == 1
     box = reader.pages[0].mediabox
@@ -22,7 +36,7 @@ def test_duplex_pdf_is_one_a4_page():
 
 
 def test_single_pdf_is_one_a4_page():
-    data = pdfgen.compose_pdf([_card()], 300)
+    data = _pdf([_card()])
     reader = PdfReader(io.BytesIO(data))
     assert len(reader.pages) == 1
     assert abs(float(reader.pages[0].mediabox.width) - 595.3) < 1.5
@@ -67,7 +81,7 @@ def test_oversized_fallback_scales_and_reports_it():
     ops, _, _, _, _, scale = _plan_duplex(2550, 3508)
     assert any(kind == "resize" for kind, _ in ops)
     assert scale < 1.0
-    assert pdfgen.compose_pdf([_card(2550, 3508)] * 2, 300).startswith(b"%PDF")
+    assert _pdf([_card(2550, 3508)] * 2).startswith(b"%PDF")
 
 
 def test_compose_canvas_is_a4_at_300dpi():
@@ -149,7 +163,7 @@ def test_exceeds_print_area_rejects_impossible_page_counts():
 
 def test_canvas_uses_scan_background_color():
     bg = (238, 236, 230)
-    data = pdfgen.compose_pdf([_card(), _card()], 300, bg_color=bg)
+    data = _pdf([_card(), _card()], bg_color=bg)
     reader = PdfReader(io.BytesIO(data))
     page_img = next(iter(reader.pages[0].images)).image.convert("RGB")
     corner = page_img.getpixel((5, 5))
