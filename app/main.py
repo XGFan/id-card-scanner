@@ -218,13 +218,17 @@ def _entries() -> list[dict] | None:
 
 
 def _bg_color(entry: dict) -> tuple[int, int, int]:
-    """画布底色：整幅原件时不用扫描背景采样色。
+    """画布底色：只有「识别成功且原件铺满玻璃板」时才弃用扫描背景采样色。
 
-    原件铺满玻璃板时，采样环带落在检测框外的玻璃板边缘暗带上（实测中位数 116），
-    拿它做底色会在页面顶底留下深灰边条——难看，打出来还是满版铺墨。那种情形下
-    「扫描背景」本就不存在，剩下的缝隙按纸张理解用白色。
+    那种情形下采样环带落在检测框外的玻璃板边缘暗带上（实测中位数 116），拿它做
+    底色会在页面顶底留下深灰边条——难看，打出来还是满版铺墨；此时「扫描背景」
+    本就不存在，剩下的缝隙按纸张理解用白色。
+
+    识别失败必须走另一条路：那时 coverage 也是 1.0，但 bg 来自 _estimate_bg 的
+    **全图中位数**，是个好值。用纯白会让缩小后的整幅原图周围露出一圈白边，
+    把回退路径本来有的复印观感弄丢。
     """
-    if entry["coverage"] > imaging.FULL_PAGE_COVERAGE:
+    if entry["detected"] and entry["coverage"] > imaging.FULL_PAGE_COVERAGE:
         return pdfgen.WHITE
     return entry["bg"]
 

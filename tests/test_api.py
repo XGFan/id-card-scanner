@@ -107,9 +107,19 @@ def test_switching_mode_clears_scanned_sides(client):
 
 
 def test_full_page_original_falls_back_to_white_ground(client):
-    # 整幅原件时采样环带落在玻璃板边缘暗带上，拿它做底色会在页面顶底留下深灰边条
-    assert main._bg_color({"coverage": 0.99, "bg": (116, 116, 116)}) == (255, 255, 255)
-    assert main._bg_color({"coverage": 0.30, "bg": (224, 222, 218)}) == (224, 222, 218)
+    # 识别成功且铺满：采样环带落在玻璃板边缘暗带上，用它会在页面顶底留下深灰边条
+    assert main._bg_color(
+        {"detected": True, "coverage": 0.99, "bg": (116, 116, 116)}
+    ) == (255, 255, 255)
+    # 正常大小的原件：环带取到的是真实扫描背景，照常用
+    assert main._bg_color(
+        {"detected": True, "coverage": 0.30, "bg": (224, 222, 218)}
+    ) == (224, 222, 218)
+    # 识别失败：coverage 同样是 1.0，但 bg 是全图中位数这个好值，不能换成纯白，
+    # 否则缩小后的整幅原图周围会露出一圈白边
+    assert main._bg_color(
+        {"detected": False, "coverage": 1.0, "bg": (224, 222, 218)}
+    ) == (224, 222, 218)
 
 
 def test_unknown_mode_rejected(client):
