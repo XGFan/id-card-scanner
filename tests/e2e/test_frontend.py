@@ -105,6 +105,28 @@ def test_print_panel_sends_chosen_options(page, printed):
     assert printed[0]["scaling"] == "none"  # 默认真 1:1
 
 
+def test_lost_true_size_is_reported_not_swallowed(page):
+    """1:1 破掉必须说出来，且不能再声称「下载的 PDF 完整」。
+
+    玻璃板 215.9mm 宽而 A4 画布只有 210mm，单页模式铺满玻璃板必然缩 2.7%。
+    上一版这里显示的是「下载的 PDF 完整」——在这个场景下是句假话。
+    """
+    _scan(page, "front")
+    _scan(page, "back")
+    page.evaluate("() => render({ ...lastState, scale: 0.9729, clipped: true })")
+    note = page.text_content("#clipnote")
+    assert "2.7%" in note and "不再是 1:1" in note
+    assert "PDF 完整" not in note
+
+    # 没缩的时候照旧只报裁边，并明确 PDF 是完整的
+    page.evaluate("() => render({ ...lastState, scale: 1.0, clipped: true })")
+    note = page.text_content("#clipnote")
+    assert "PDF 完整" in note and "1:1" not in note
+
+    page.evaluate("() => render({ ...lastState, scale: 1.0, clipped: false })")
+    assert page.is_hidden("#clipnote")
+
+
 def test_white_ground_reaches_preview_and_pdf_links(page):
     _scan(page, "front")
     _scan(page, "back")
