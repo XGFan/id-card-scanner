@@ -50,6 +50,9 @@ _TAG_MIME = 0x49
 _SUCCESS_MAX = 0x00FF  # 0x0000-0x00FF 都属 successful-*
 
 _TIMEOUT = httpx.Timeout(connect=10.0, read=60.0, write=30.0, pool=10.0)
+# IPP 状态响应只有几 KB。不封顶的话响应大小完全由对端决定，配合 POST /api/device
+# 能指定任意地址，一次请求就能让进程吃下几百 MB 而被 OOM 杀掉。
+_MAX_RESPONSE = 1 << 20
 
 # 打印机停机原因 → 人话。IPP 允许原因带 -error/-warning/-report 后缀，先剥掉再查。
 _STATE_REASONS = {
@@ -88,8 +91,14 @@ def derive_url(scan_url: str) -> str:
 
     资源路径按主流设备硬编码为 /ipp/print，与 devices.py 把 eSCL 根路径
     假定为 /eSCL 是同一个取舍。
+
+    hostname 会剥掉 IPv6 字面量的方括号，直接拼回去会得到 http://::1:631/...
+    这种畸形地址，后续解析 port 时抛 ValueError——而设备是先落盘再探测的，
+    于是一个请求就能让服务重启后依然 500。含冒号即补回方括号。
     """
     host = urlsplit(scan_url).hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
     return f"http://{host}:{IPP_PORT}{IPP_PATH}"
 
 
@@ -97,6 +106,8 @@ def _printer_uri(url: str) -> str:
     """HTTP 端点 → printer-uri 属性值（ipp:// 方案，默认端口省略以匹配设备自报值）。"""
     parts = urlsplit(url)
     netloc = parts.hostname or ""
+    if ":" in netloc:
+        netloc = f"[{netloc}]"
     if parts.port and parts.port != IPP_PORT:
         netloc = f"{netloc}:{parts.port}"
     return f"ipp://{netloc}{parts.path or IPP_PATH}"
@@ -209,9 +220,11 @@ def parse_message(data: bytes) -> tuple[int, dict[str, list]]:
         i += value_len
         if name is None:
             continue
-        if tag in (_TAG_INTEGER, _TAG_ENUM) and value_len == 4:
+        # 按 raw 的**实际**长度判断，不是声明的 value_len：响应在末尾被截断时
+        # 切片会短于声明值，照声明解码会抛 struct.error / IndexError
+        if tag in (_TAG_INTEGER, _TAG_ENUM) and len(raw) == 4:
             value = struct.unpack(">i", raw)[0]
-        elif tag == _TAG_BOOLEAN and value_len == 1:
+        elif tag == _TAG_BOOLEAN and len(raw) == 1:
             value = bool(raw[0])
         else:
             value = raw.decode("utf-8", "replace")
@@ -258,11 +271,14 @@ async def get_printer_attributes(url: str) -> dict[str, list]:
 
 
 async def is_available(url: str) -> bool:
-    """快速探测：能取回打印机属性即视为可打印。"""
+    """快速探测：能取回打印机属性即视为可打印。
+
+    探测**绝不能抛**：它挂在 /api/device 上，一台行为异常的设备不该让页面打不开。
+    """
     try:
         await get_printer_attributes(url)
         return True
-    except (PrintError, httpx.HTTPError):
+    except (PrintError, httpx.HTTPError, ValueError, IndexError, struct.error):
         return False
 
 
@@ -301,7 +317,16 @@ async def print_jpeg(
 
 
 async def _post(client: httpx.AsyncClient, url: str, body: bytes) -> bytes:
-    resp = await client.post(url, content=body, headers={"Content-Type": "application/ipp"})
-    if resp.status_code != 200:
-        raise PrintError(f"打印机拒绝了请求（HTTP {resp.status_code}）")
-    return resp.content
+    async with client.stream(
+        "POST", url, content=body, headers={"Content-Type": "application/ipp"}
+    ) as resp:
+        if resp.status_code != 200:
+            raise PrintError(f"打印机拒绝了请求（HTTP {resp.status_code}）")
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in resp.aiter_bytes():
+            total += len(chunk)
+            if total > _MAX_RESPONSE:
+                raise PrintError("打印机返回的响应过大，已中断")
+            chunks.append(chunk)
+    return b"".join(chunks)

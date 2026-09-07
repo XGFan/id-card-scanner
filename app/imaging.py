@@ -11,8 +11,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
-from typing import Iterator
 
 import cv2
 import numpy as np
@@ -71,7 +71,7 @@ def detect_card(
                 _estimate_bg(bgr, expanded, dpi),
                 quad=cv2.boxPoints(rect),
                 margin_mm=margin / dpi * 25.4,
-                coverage=rect[1][0] * rect[1][1] / image_area,
+                coverage=min(1.0, rect[1][0] * rect[1][1] / image_area),
             )
     return DetectResult(bgr, False, _estimate_bg(bgr, None, dpi))
 
@@ -96,7 +96,7 @@ def crop_with_rect(
         _estimate_bg(bgr, expanded, dpi),
         quad=cv2.boxPoints(rect),
         margin_mm=margin / dpi * 25.4,
-        coverage=w * h / image_area,
+        coverage=min(1.0, w * h / image_area),  # 手动框可越出图像边界，夹回定义域
     )
 
 

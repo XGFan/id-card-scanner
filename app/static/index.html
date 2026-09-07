@@ -186,7 +186,7 @@
       <label><input id="mono" type="checkbox"> 黑白</label>
       <label><input id="white" type="checkbox"> 白底省墨</label>
       <label id="fitwrap" hidden><input id="fit" type="checkbox"> 完整打印（缩小约 5%）</label>
-      <p class="note" id="clipnote" hidden>内容超出可打区，打印时四边各约 8mm 会被裁掉；下载的 PDF 完整。</p>
+      <p class="note" id="clipnote" hidden></p>
     </section>
 
     <p class="tip">预览区内：触摸板捏合或 Ctrl+滚轮缩放，缩放后可拖拽/双指平移，双击复位</p>
@@ -477,6 +477,10 @@ overlay.addEventListener('pointerdown', (e) => {
     const sx = +e.target.dataset.sx, sy = +e.target.dataset.sy;
     const off = rot((-sx * r.w) / 2, (-sy * r.h) / 2, r.angle);
     cropDrag = { role, fx: r.cx + off.x, fy: r.cy + off.y };
+  } else if (role === 'rotate') {
+    // 记下按下时指针与手柄的角度差，否则第一次 move 会跳约 3.5°
+    const grab = (Math.atan2(p.y - r.cy, p.x - r.cx) * 180) / Math.PI + 90;
+    cropDrag = { role, offset: grab - r.angle };
   } else {
     cropDrag = { role, px: p.x, py: p.y, cx: r.cx, cy: r.cy };
   }
@@ -490,7 +494,7 @@ overlay.addEventListener('pointermove', (e) => {
     r.cx = cropDrag.cx + (p.x - cropDrag.px);
     r.cy = cropDrag.cy + (p.y - cropDrag.py);
   } else if (cropDrag.role === 'rotate') {
-    r.angle = (Math.atan2(p.y - r.cy, p.x - r.cx) * 180) / Math.PI + 90;
+    r.angle = (Math.atan2(p.y - r.cy, p.x - r.cx) * 180) / Math.PI + 90 - cropDrag.offset;
   } else {
     const d = rot(p.x - cropDrag.fx, p.y - cropDrag.fy, -r.angle);
     const w = Math.max(MIN_SIDE, Math.abs(d.x));
@@ -502,6 +506,9 @@ overlay.addEventListener('pointermove', (e) => {
   }
   drawCrop();
 });
+
+// 手柄尺寸按当前屏幕比例换算，窗口尺寸变了必须重画，否则停在旧比例
+window.addEventListener('resize', drawCrop);
 
 const endCropDrag = () => { cropDrag = null; };
 overlay.addEventListener('pointerup', endCropDrag);
@@ -634,8 +641,23 @@ function render(state) {
   // 打印：两面齐备且设备支持 IPP 才出现
   $('printbar').hidden = !(done && canPrint);
   $('fitwrap').hidden = !state.clipped;
-  $('clipnote').hidden = !state.clipped;
   if (!state.clipped) $('fit').checked = false;
+
+  // 缩放优先报：1:1 破掉比「边缘被裁」严重得多，而且此时 PDF 也不再是原尺寸，
+  // 不能再说「下载的 PDF 完整」这种话
+  const shrunk = (state.scale || 1) < 0.999;
+  const notes = [];
+  if (shrunk) {
+    notes.push(`内容比 A4 画布大，已整体缩小 ${((1 - state.scale) * 100).toFixed(1)}%——`
+      + `纸上和 PDF 里都不再是 1:1 原尺寸。`);
+  }
+  if (state.clipped) {
+    notes.push(shrunk
+      ? '此外打印时四边各约 8mm 会被裁掉。'
+      : '内容超出可打区，打印时四边各约 8mm 会被裁掉；下载的 PDF 完整。');
+  }
+  $('clipnote').textContent = notes.join('');
+  $('clipnote').hidden = notes.length === 0;
   $('btn-print').disabled = scanning || !!crop;
   if (crop) {
     setHint('拖动四角改大小、顶部圆点旋转、框内拖动移动；虚线是会额外带上的 12mm 背景余量');
@@ -688,7 +710,9 @@ async function scan(side) {
 
 async function fetchState() {
   try { return await (await fetch('/api/state')).json(); }
-  catch { return { mode: 'duplex', front: null, back: null }; }
+  // 保住当前 mode：伪造成 duplex 会让界面重建成双面而服务端仍在单页，
+  // 用户下一次点扫描就会收到 404
+  catch { return { ...lastState }; }
 }
 
 async function openPicker() {

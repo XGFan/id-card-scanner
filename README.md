@@ -78,7 +78,7 @@ uv run python -m app
 | `POST` | `/api/mode` | 切换扫描模式（`{mode: "duplex"\|"single"}`），并清空当前结果 |
 | `POST` | `/api/scan/{side}` | 触发一次平板扫描并处理该面（side 取决于模式，见下） |
 | `GET` | `/api/image/{side}` | 该面处理后的原件图（JPEG） |
-| `GET` | `/api/preview/{side}` | 该面原始扫描图 + 自动框选效果（页面主预览） |
+| `GET` | `/api/preview/{side}` | 该面原始扫描图（降采样，不烧框；框由前端按 state 里的 quad 画） |
 | `GET` | `/api/composite` | 复印件页的图片预览（与 PDF 同源画布） |
 | `GET` | `/api/pdf` | 复印件页 PDF（各面齐备后可用，否则 409） |
 | `GET` | `/api/state` | 当前模式与各面的状态 |
@@ -90,6 +90,8 @@ uv run python -m app
 `side` 在双面模式下是 `front` / `back`，单页模式下是 `single`；用错会返回 404。
 `/api/composite` 与 `/api/pdf` 接受 `?white=true` 出白底版本。
 `/api/device` 的 `can_print` 表示该设备的 IPP 端点是否可达。
+`/api/state` 的 `clipped` 表示内容会伸进打印机吃不到的那一圈，
+`scale` 小于 1 表示内容比 A4 画布大、已整体缩小（**此时不再是 1:1**）。
 
 ## 开发
 

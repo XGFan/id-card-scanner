@@ -73,7 +73,7 @@ def compose_canvas(
     margins = list(margins_px or [DEFAULT_MARGIN_PX] * len(images))
     slots, safe = _layout(len(images))
     for img, (top, box_h), margin_px in zip(images, slots, margins):
-        ops, size, x, y, feather = _plan(
+        ops, size, x, y, feather, _ = _plan(
             img.width, img.height, scan_dpi, box_h, margin_px, safe
         )
         placed = _apply(img, ops, bg_color)
@@ -81,7 +81,7 @@ def compose_canvas(
             canvas.paste(placed, (x, top + y), _feather_mask(*size, feather))
         else:
             canvas.paste(placed, (x, top + y))
-    return _whiten(canvas, bg_color) if white_ground else canvas
+    return _whiten(canvas) if white_ground else canvas
 
 
 def compose_pdf(
@@ -110,10 +110,12 @@ def exceeds_print_area(
     只用来在页面上提示「打印会裁掉边缘，下载的 PDF 完整」，不改变任何渲染。
     只吃尺寸不吃图像——/api/state 每次渲染都要用，不能在那里解码整幅 JPEG。
     """
+    if not 1 <= len(sizes) <= 2:
+        raise ValueError("复印件页只支持 1 张（单页）或 2 张（双面）")
     margins = list(margins_px or [DEFAULT_MARGIN_PX] * len(sizes))
     slots, safe = _layout(len(sizes))
     for (width, height), (top, box_h), margin_px in zip(sizes, slots, margins):
-        _, (w, h), x, y, _ = _plan(width, height, scan_dpi, box_h, margin_px, safe)
+        _, (w, h), x, y, _, _ = _plan(width, height, scan_dpi, box_h, margin_px, safe)
         if x < PRINT_SAFE_PX or x + w > A4_W - PRINT_SAFE_PX:
             return True
         if top + y < PRINT_SAFE_PX or top + y + h > A4_H - PRINT_SAFE_PX:
@@ -121,8 +123,37 @@ def exceeds_print_area(
     return False
 
 
-def _whiten(canvas: Image.Image, bg_color: tuple[int, int, int]) -> Image.Image:
-    """省墨白底：把背景采样色全局拉伸到纯白。
+def render_scale(
+    sizes: Sequence[tuple[int, int]],
+    scan_dpi: int,
+    margins_px: Sequence[int] | None = None,
+) -> float:
+    """内容实际被整体缩放的比例，1.0 表示 1:1 完好。
+
+    小于 1 就意味着纸上的尺寸不再真实，必须告诉用户——1:1 是这个项目的根基，
+    静默破掉比破掉本身更糟。最常见的触发是单页模式铺满玻璃板：玻璃板 215.9mm
+    宽、A4 画布 210mm，差的这 6mm 必然走兜底缩放。
+    """
+    margins = list(margins_px or [DEFAULT_MARGIN_PX] * len(sizes))
+    slots, safe = _layout(len(sizes))
+    scale = 1.0
+    for (width, height), (_, box_h), margin_px in zip(sizes, slots, margins):
+        *_, fallback = _plan(width, height, scan_dpi, box_h, margin_px, safe)
+        scale = min(scale, fallback)
+    return scale
+
+
+WHITEN_PERCENTILE = 90   # 「纸白」的取样分位：整页背景占多数时即背景色，
+                         # 文档铺满时即纸张本身的色调，两种页面都取得对
+WHITEN_MAX_GAIN = 1.6    # 增益上限：深色原件的分位值会很低，不设限会整页过曝
+
+
+def _whiten(canvas: Image.Image) -> Image.Image:
+    """省墨白底：把「纸白」全局拉伸到纯白。
+
+    基准**从画布自己取**，不能用 bg_color——那个参数身兼三职（画布填充色、旋转
+    填充色、拉伸基准），而原件铺满玻璃板时画布填充色已被换成纯白，拿它当基准
+    增益就是 1.0，LUT 退化成恒等映射：偏偏最费墨的那种页面一点也推不白。
 
     **必须作用在合成完的整页上**，而不是把画布底色直接设成白——贴上去的原件图
     带着真实扫描背景的余量（浅灰、有光晕梯度），纯白画布配灰余量就是迭代 8-10
@@ -135,22 +166,29 @@ def _whiten(canvas: Image.Image, bg_color: tuple[int, int, int]) -> Image.Image:
     副作用：逐通道线性增益（224→255 约 1.14 倍）会让白色原件本体轻微过曝，
     边界靠卡缘阴影维持。真复印机的「去底」也是这个代价。
     """
+    sample = np.asarray(canvas)[::8, ::8]  # 降采样取分位，够准且省
     lut: list[int] = []
-    for value in bg_color:
-        gain = 255.0 / max(1, value)
+    for channel in range(3):
+        white = float(np.percentile(sample[..., channel], WHITEN_PERCENTILE))
+        gain = min(WHITEN_MAX_GAIN, 255.0 / max(1.0, white))
         lut.extend(min(255, round(level * gain)) for level in range(256))
     return canvas.point(lut)
 
 
 def _plan(
     width: int, height: int, scan_dpi: int, box_h: int, margin_px: int, safe: int
-) -> tuple[list[tuple[str, tuple | None]], tuple[int, int], int, int, int]:
-    """纯数值的落位计算：返回（变换步骤, 最终尺寸, x, 格位内 y, 羽化宽度）。
+) -> tuple[list[tuple[str, tuple | None]], tuple[int, int], int, int, int, float]:
+    """纯数值的落位计算：返回（变换步骤, 最终尺寸, x, 格位内 y, 羽化宽度, 兜底缩放比）。
+
+    兜底缩放比 1.0 表示保住了 1:1；小于 1 表示放不下、已整体缩小，此时物理尺寸
+    不再真实。玻璃板是 215.9mm 宽而 A4 画布只有 210mm，所以单页模式下铺满玻璃板
+    的内容必然走到这一步——这个比例要能报给用户，不能静默发生。
 
     与 _apply 拆开是为了让 exceeds_print_area 能只算几何、不解码图像
     （/api/state 每次渲染都要用），同时两边共用同一份分支逻辑不会漂移。
     """
     ops: list[tuple[str, tuple | None]] = []
+    fallback_scale = 1.0
     if scan_dpi != CANVAS_DPI:
         # 统一到画布 DPI，物理尺寸不变
         ratio = CANVAS_DPI / scan_dpi
@@ -158,30 +196,48 @@ def _plan(
         margin_px = round(margin_px * ratio)
         ops.append(("resize", (width, height)))
     fit_w, fit_h = A4_W - 2 * safe, box_h - 2 * safe
-    if width > fit_w or height > fit_h:
-        # 超出格位时先裁掉裁剪余量保 1:1（余量是环境装饰，原件尺寸才是硬指标；
-        # 只允许裁掉实际余量，防止裁进原件本体）
-        trim = 2 * margin_px
-        crop_w = min(width, max(fit_w, width - trim))
-        crop_h = min(height, max(fit_h, height - trim))
-        if (crop_w, crop_h) != (width, height):
-            dx, dy = (width - crop_w) // 2, (height - crop_h) // 2
-            ops.append(("crop", (dx, dy, dx + crop_w, dy + crop_h)))
-            margin_px = max(0, margin_px - max(dx, dy))
-            width, height = crop_w, crop_h
-    if height > fit_h and height <= fit_w and width <= fit_h:
+    trim = 2 * margin_px
+
+    def crop_to(w: int, h: int, target_w: int, target_h: int) -> tuple[int, int]:
+        """按需裁掉裁剪余量：只裁到刚好放下，且只允许裁实际余量，不碰原件本体。"""
+        return min(w, max(target_w, w - trim)), min(h, max(target_h, h - trim))
+
+    def fits(w: int, h: int) -> bool:
+        return w <= fit_w and h <= fit_h
+
+    # 先决定要不要旋转，再裁余量——顺序反过来的话，竖放放不下、裁完还是放不下、
+    # 最后仍要旋转的原件（双面模式下 13.8–20cm 高，户口本内页/护照资料页都在这个
+    # 区间）会被白白裁掉整圈 12mm 余量，margin_px 归零 → 羽化归零 → 贴图边界露出
+    # 硬接缝，正是迭代 8-10 解决掉的那个问题。
+    # 旋转条件也不能只看高度溢出：宽度溢出但转 90° 能 1:1 放下的横向原件，
+    # 只看高度会直接掉进兜底缩放、白白丢掉 1:1。
+    swap = (
+        not fits(width, height)
+        and not fits(*crop_to(width, height, fit_w, fit_h))
+        and fits(*crop_to(height, width, fit_w, fit_h))
+    )
+    # 打算旋转时，裁剪要在旋转前的朝向下按交换过的目标框来算
+    target_w, target_h = (fit_h, fit_w) if swap else (fit_w, fit_h)
+    crop_w, crop_h = crop_to(width, height, target_w, target_h)
+    if (crop_w, crop_h) != (width, height):
+        dx, dy = (width - crop_w) // 2, (height - crop_h) // 2
+        ops.append(("crop", (dx, dy, dx + crop_w, dy + crop_h)))
+        margin_px = max(0, margin_px - max(dx, dy))
+        width, height = crop_w, crop_h
+    if swap:
         # 竖放放不下但横放能 1:1 放下 → 旋转，保住真实尺寸
         ops.append(("rotate", None))
         width, height = height, width
     if width > fit_w or height > fit_h:
-        # 兜底（找边失败回退整幅原图时）：缩放放入，此时放弃 1:1
-        scale = min(fit_w / width, fit_h / height)
-        width, height = max(1, round(width * scale)), max(1, round(height * scale))
+        # 兜底：缩放放入，此时放弃 1:1（找边失败回退整幅原图，或原件宽于画布）
+        fallback_scale = min(fit_w / width, fit_h / height)
+        width = max(1, round(width * fallback_scale))
+        height = max(1, round(height * fallback_scale))
         ops.append(("resize", (width, height)))
     x = (A4_W - width) // 2
     y = (box_h - height) // 2
     feather = min(FEATHER, margin_px)  # 羽化只能吃余量，不能把原件边缘变半透明
-    return ops, (width, height), x, y, feather
+    return ops, (width, height), x, y, feather, fallback_scale
 
 
 def _apply(

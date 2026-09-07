@@ -1,3 +1,5 @@
+import asyncio
+
 import cv2
 import numpy as np
 import pytest
@@ -21,6 +23,12 @@ printed: list[dict] = []
 @pytest.fixture()
 def client(monkeypatch):
     printed.clear()
+    # 锁在首次使用时绑定事件循环。E2E 的 uvicorn 跑在自己的循环里，同一个会话里
+    # 先跑过 E2E 再跑这些用例，复用同一把锁会 RuntimeError（生产只有一个循环，
+    # 不受影响）。每个用例换一批新锁。
+    main._scan_lock = asyncio.Lock()
+    main._print_lock = asyncio.Lock()
+    main._render_lock = asyncio.Lock()
     main._sides.clear()
     main._mode = main.DEFAULT_MODE
     main._device = {"name": "测试扫描仪", "url": "http://fake-printer:8080"}
@@ -120,6 +128,47 @@ def test_full_page_original_falls_back_to_white_ground(client):
     assert main._bg_color(
         {"detected": False, "coverage": 1.0, "bg": (224, 222, 218)}
     ) == (224, 222, 218)
+
+
+def test_state_reports_lost_true_size(client, monkeypatch):
+    # 单页模式扫一张铺满玻璃板的原件：内容比 A4 画布宽，1:1 保不住，state 必须说出来
+    def full_platen() -> bytes:
+        img = np.full((3508, 2550, 3), 60, dtype=np.uint8)
+        cv2.rectangle(img, (10, 10), (2540, 3498), (235, 235, 235), -1)
+        ok, buf = cv2.imencode(".jpg", img)
+        assert ok
+        return buf.tobytes()
+
+    async def fake_scan(base_url: str, dpi: int) -> bytes:
+        return full_platen()
+
+    monkeypatch.setattr(main.escl, "scan_jpeg", fake_scan)
+    client.post("/api/mode", json={"mode": "single"})
+    state = client.post("/api/scan/single").json()
+    assert state["scale"] < 0.99, state["scale"]
+
+    # 正常大小的证件不受影响。注意不能用 monkeypatch.undo()——client fixture 用的是
+    # 同一个 monkeypatch 实例，undo 会把它的假扫描也一起撤掉、退回真设备
+    async def small_card(base_url: str, dpi: int) -> bytes:
+        return _fake_platen_jpeg()
+
+    monkeypatch.setattr(main.escl, "scan_jpeg", small_card)
+    client.post("/api/reset")
+    client.post("/api/mode", json={"mode": "duplex"})
+    client.post("/api/scan/front")
+    assert client.post("/api/scan/back").json()["scale"] == 1.0
+
+
+@pytest.mark.parametrize(
+    "body",
+    [{"copies": 0}, {"copies": 100}, {"scaling": "auto"}],
+)
+def test_print_rejects_bad_options_before_touching_device(client, body):
+    # 422 而不是 502：这是客户端输入错误，不该先跟打印机往返一次再报成设备故障
+    client.post("/api/scan/front")
+    client.post("/api/scan/back")
+    assert client.post("/api/print", json=body).status_code == 422
+    assert not printed
 
 
 def test_unknown_mode_rejected(client):

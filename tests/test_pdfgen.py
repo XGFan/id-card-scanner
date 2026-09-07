@@ -1,5 +1,6 @@
 import io
 
+import pytest
 from PIL import Image
 from pypdf import PdfReader
 
@@ -27,18 +28,46 @@ def test_single_pdf_is_one_a4_page():
     assert abs(float(reader.pages[0].mediabox.width) - 595.3) < 1.5
 
 
+def _plan_duplex(w, h, margin_px=pdfgen.DEFAULT_MARGIN_PX):
+    return pdfgen._plan(w, h, 300, pdfgen.A4_H // 2, margin_px, pdfgen.MARGIN)
+
+
 def test_tall_card_rotated_to_keep_true_size():
-    # 高度超过半页但横放能 1:1 放下 → 应旋转而非缩放
-    tall = _card(700, 2000)
-    data = pdfgen.compose_pdf([tall, tall], 300)
-    assert data.startswith(b"%PDF")
+    # 高度超过半页但横放能 1:1 放下 → 必须旋转，而不是缩放
+    ops, size, _, _, _, scale = _plan_duplex(700, 2000)
+    assert [kind for kind, _ in ops] == ["rotate"]
+    assert size == (2000, 700)
+    assert scale == 1.0  # 1:1 完好
 
 
-def test_oversized_fallback_scaled_to_fit():
-    # 双面模式下找边失败回退整幅原图（2550×3508）时应缩放放入，不报错
-    big = _card(2550, 3508)
-    data = pdfgen.compose_pdf([big, big], 300)
-    assert data.startswith(b"%PDF")
+def test_rotation_preserves_margin_and_feather():
+    """旋转前不该白白裁掉余量——裁完还是放不下、最后仍要旋转的原件尤其如此。
+
+    先裁后转会把 12mm 余量整圈吃掉，margin 归零 → 羽化归零 → 贴图边界露出硬接缝，
+    正是迭代 8-10 解决掉的那个问题。判据：同一张原件横放/竖放喂入，结果必须一致。
+    """
+    portrait = _plan_duplex(1200, 2000)
+    landscape = _plan_duplex(2000, 1200)
+    assert portrait[1] == landscape[1] == (2000, 1200)
+    assert portrait[4] == landscape[4] == pdfgen.FEATHER  # 羽化没被裁没
+    assert not any(kind == "crop" for kind, _ in portrait[0])
+
+
+def test_wide_original_also_rotates_instead_of_shrinking():
+    # 宽度溢出但转 90° 能 1:1 放下：只看高度溢出会白白掉进兜底缩放
+    ops, size, _, _, _, scale = pdfgen._plan(
+        3508, 2480, 300, pdfgen.A4_H, 0, pdfgen.SINGLE_MARGIN
+    )
+    assert [kind for kind, _ in ops] == ["rotate"]
+    assert size == (2480, 3508) and scale == 1.0
+
+
+def test_oversized_fallback_scales_and_reports_it():
+    # 双面模式下找边失败回退整幅原图：放不下就缩，但缩了必须报出来
+    ops, _, _, _, _, scale = _plan_duplex(2550, 3508)
+    assert any(kind == "resize" for kind, _ in ops)
+    assert scale < 1.0
+    assert pdfgen.compose_pdf([_card(2550, 3508)] * 2, 300).startswith(b"%PDF")
 
 
 def test_compose_canvas_is_a4_at_300dpi():
@@ -56,6 +85,20 @@ def test_single_mode_keeps_full_a4_original_at_true_size():
         assert canvas.getpixel(xy) == (200, 60, 40)
 
 
+def test_full_platen_original_cannot_keep_true_size_on_a4():
+    """玻璃板 215.9mm 宽而 A4 画布只有 210mm，铺满玻璃板的内容必然被缩。
+
+    这不是可以修的 bug（宽于 A4 的东西没法在 A4 上 1:1 印全），但**必须报出来**：
+    1:1 是项目根基，静默破掉比破掉本身更糟。上一版测试用 2480 宽——恰好是唯一
+    不触发缩放的宽度，所以没挡住。
+    """
+    assert pdfgen.render_scale([(2550, 3508)], 300, [0]) < 0.98
+    # 正好 A4 宽：不缩，1:1 完好
+    assert pdfgen.render_scale([(pdfgen.A4_W, pdfgen.A4_H)], 300, [0]) == 1.0
+    # 正常尺寸的证件双面：更不会缩
+    assert pdfgen.render_scale([(1012, 638), (1012, 638)], 300) == 1.0
+
+
 def test_duplex_mode_still_confines_each_side_to_half_page():
     # 同一张整幅 A4 原件走双面模式时必须缩进半页，不能溢出到另一半
     full = _card(pdfgen.A4_W, pdfgen.A4_H, color=(200, 60, 40))
@@ -63,6 +106,43 @@ def test_duplex_mode_still_confines_each_side_to_half_page():
     # 上半页正中被正面占据，下半页正中应是反面那张小卡而非溢出的正面
     assert canvas.getpixel((pdfgen.A4_W // 2, pdfgen.A4_H // 4)) == (200, 60, 40)
     assert canvas.getpixel((5, pdfgen.A4_H // 2 + 5)) == (255, 255, 255)
+
+
+def test_white_ground_works_even_when_canvas_fill_is_already_white():
+    """原件铺满玻璃板时画布填充色被换成纯白，白底不能因此退化成恒等映射。
+
+    那种页面恰恰是最费墨的一种。基准必须从画布自身取，不能用 bg_color——
+    它同时还是画布填充色和旋转填充色，一参三用。
+    """
+    page = Image.new("RGB", (pdfgen.A4_W, pdfgen.A4_H), (232, 232, 232))
+    canvas = pdfgen.compose_canvas(
+        [page], 300, bg_color=(255, 255, 255), margins_px=[0], white_ground=True
+    )
+    assert canvas.getpixel((pdfgen.A4_W // 2, pdfgen.A4_H // 2)) == (255, 255, 255)
+
+
+def test_white_ground_is_a_global_transform():
+    # 全局性是接缝不可见的前提：同一个输入值在任何位置都要映射到同一个输出值
+    page = Image.new("RGB", (pdfgen.A4_W, pdfgen.A4_H), (230, 230, 230))
+    page.paste(Image.new("RGB", (400, 400), (120, 120, 120)), (100, 100))
+    page.paste(Image.new("RGB", (400, 400), (120, 120, 120)), (1500, 2500))
+    canvas = pdfgen.compose_canvas([page], 300, margins_px=[0], white_ground=True)
+    assert canvas.getpixel((200, 200)) == canvas.getpixel((1600, 2600))
+    assert canvas.getpixel((50, 50)) == (255, 255, 255)
+
+
+def test_exceeds_print_area_flags_only_content_near_the_edges():
+    # 画布四边各 8mm 打印时吃不到（实测值，见 ADR 0002）
+    small = (1012, 638)
+    assert not pdfgen.exceeds_print_area([small, small], 300)
+    # 铺满画布的单页内容一定伸进那一圈
+    assert pdfgen.exceeds_print_area([(pdfgen.A4_W, pdfgen.A4_H)], 300, [0])
+
+
+def test_exceeds_print_area_rejects_impossible_page_counts():
+    # 与 compose_canvas 保持同一条校验，否则 zip 会静默截断成 2 张
+    with pytest.raises(ValueError):
+        pdfgen.exceeds_print_area([(100, 100)] * 3, 300)
 
 
 def test_canvas_uses_scan_background_color():

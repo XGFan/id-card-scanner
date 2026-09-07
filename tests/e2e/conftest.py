@@ -16,6 +16,7 @@ import cv2
 import numpy as np
 import pytest
 
+
 def pytest_collection_modifyitems(config, items) -> None:
     """默认跳过整个 e2e 目录。
 

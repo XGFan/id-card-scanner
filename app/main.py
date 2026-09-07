@@ -18,6 +18,7 @@ import os
 import time
 from datetime import datetime
 from pathlib import Path
+from typing import Literal
 from urllib.parse import quote
 
 import cv2
@@ -25,7 +26,7 @@ import numpy as np
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, Response
 from PIL import Image
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from . import config, devices, escl, imaging, ipp, pdfgen, settings
 
@@ -42,6 +43,10 @@ _scan_lock = asyncio.Lock()
 # 「扫描中不能打印」这种没必要的限制。这把锁只防连点重复出纸——
 # 打印是不可撤销的物理动作，和扫描、下载 PDF 完全不是一个性质。
 _print_lock = asyncio.Lock()
+# 合成锁：make_page_background 单次峰值约 140MB（迭代 13 的 OOM 就在这个函数），
+# 而 composite / pdf / print 三个出口都会调它。不串行的话「预览还在加载时点打印」
+# 这种正常时序就能让两份同时在飞，直接把峰值翻倍逼近 768Mi 的 limit。
+_render_lock = asyncio.Lock()
 # side -> {"jpeg": bytes, "detected": bool, "bg": (r, g, b), "ts": float}
 _sides: dict[str, dict] = {}
 
@@ -75,14 +80,19 @@ class RectIn(BaseModel):
 
 
 class PrintIn(BaseModel):
-    copies: int = 1
+    """约束写在这里而不是 ipp.build_print_job：后者在 print_jpeg 里是**先跟打印机
+    往返一次再** build 的，把校验留在下游等于让一个客户端输入错误白跑一次设备
+    请求、再以 502「打印失败」的形式报出去。放在模型上由 FastAPI 直接 422。"""
+
+    copies: int = Field(1, ge=1, le=99)
     monochrome: bool = False
-    scaling: str = "none"  # none = 真 1:1；fit = 让打印机缩进可打区
+    scaling: Literal["none", "fit"] = "none"  # none = 真 1:1；fit = 打印机缩进可打区
     white_ground: bool = False
 
 
 class DeviceIn(BaseModel):
-    url: str
+    # 长度封顶：printer-uri 会进 IPP 的 16 位长度字段，超 64KB 直接 struct.error
+    url: str = Field(max_length=2048)
     name: str = ""
     model: str = ""
     location: str = ""
@@ -140,6 +150,8 @@ async def set_mode(body: ModeIn) -> dict:
     global _mode
     if body.mode not in MODES:
         raise HTTPException(422, "mode 必须是 duplex 或 single")
+    if body.mode == _mode:
+        return _state()  # 切到当前模式是空操作，不该把已扫结果清掉
     # 与扫描共用锁：飞行中的扫描落地后再切，避免切完又被写回上一模式的结果
     async with _scan_lock:
         _mode = body.mode
@@ -289,6 +301,10 @@ def _rect_from(body: RectIn, entry: dict) -> cv2.typing.RotatedRect:
         raise HTTPException(422, "框选的宽高必须为正数")
     if body.w > 2 * width or body.h > 2 * height:
         raise HTTPException(422, "框选大小超出了扫描图的合理范围")
+    # 角度是周期量，卡紧不损失任何表达力；1e308 虽是有限值，却会让 cos/sin
+    # 丢光精度、产出 NaN 角点，最后在 int(round(nan)) 上抛 ValueError
+    if not -360.0 <= body.angle <= 360.0:
+        raise HTTPException(422, "框选角度超出范围")
     # 框心必须落在图内；框可以略微超出边界（贴边原件很正常），由 _clamp_margin 兜住
     if not (0 <= body.cx <= width and 0 <= body.cy <= height):
         raise HTTPException(422, "框选中心超出了扫描图范围")
@@ -363,7 +379,8 @@ async def composite(white: bool = False) -> Response:
         canvas.save(buf, "JPEG", quality=85)
         return buf.getvalue()
 
-    data = await asyncio.to_thread(build)
+    async with _render_lock:
+        data = await asyncio.to_thread(build)
     return Response(
         data,
         media_type="image/jpeg",
@@ -382,7 +399,8 @@ async def pdf(white: bool = False) -> Response:
         _canvas(entries, white).save(buf, "PDF", resolution=float(pdfgen.CANVAS_DPI))
         return buf.getvalue()
 
-    data = await asyncio.to_thread(build)
+    async with _render_lock:
+        data = await asyncio.to_thread(build)
     filename = f"证件-{datetime.now():%Y%m%d-%H%M}.pdf"
     return Response(
         data,
@@ -441,7 +459,8 @@ async def print_page(body: PrintIn) -> dict:
         return buf.getvalue()
 
     async with _print_lock:
-        jpeg = await asyncio.to_thread(build)
+        async with _render_lock:
+            jpeg = await asyncio.to_thread(build)
         try:
             job = await ipp.print_jpeg(
                 url,
@@ -482,7 +501,14 @@ def _state() -> dict:
             else None
         )
         entries.append(entry)
-    state["clipped"] = bool(entries) and all(entries) and pdfgen.exceeds_print_area(
-        [e["size"] for e in entries], config.SCAN_DPI, _margins_px(entries)
-    )
+    if entries and all(entries):
+        sizes = [e["size"] for e in entries]
+        margins = _margins_px(entries)
+        state["clipped"] = pdfgen.exceeds_print_area(sizes, config.SCAN_DPI, margins)
+        # 1:1 是项目根基，破掉了必须报出来。玻璃板 215.9mm 宽而 A4 画布 210mm，
+        # 单页模式铺满玻璃板时一定会走兜底缩放
+        state["scale"] = round(pdfgen.render_scale(sizes, config.SCAN_DPI, margins), 4)
+    else:
+        state["clipped"] = False
+        state["scale"] = 1.0
     return state
