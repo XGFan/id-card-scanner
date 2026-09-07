@@ -504,7 +504,10 @@ def _state() -> dict:
     if entries and all(entries):
         sizes = [e["size"] for e in entries]
         margins = _margins_px(entries)
-        state["clipped"] = pdfgen.exceeds_print_area(sizes, config.SCAN_DPI, margins)
+        safe_px = round(ipp.PRINT_SAFE_MM / 25.4 * pdfgen.CANVAS_DPI)
+        state["clipped"] = pdfgen.exceeds_print_area(
+            sizes, config.SCAN_DPI, safe_px, margins
+        )
         # 1:1 是项目根基，破掉了必须报出来。玻璃板 215.9mm 宽而 A4 画布 210mm，
         # 单页模式铺满玻璃板时一定会走兜底缩放
         state["scale"] = round(pdfgen.render_scale(sizes, config.SCAN_DPI, margins), 4)

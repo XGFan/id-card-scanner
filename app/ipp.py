@@ -25,6 +25,11 @@ IPP_PORT = 631
 IPP_PATH = "/ipp/print"
 MEDIA_A4 = "iso_a4_210x297mm"
 
+# 打印时画布四边吃不到的宽度（真机实测，见 ADR 0002）：打印机把画布 1:1 居中摆进
+# 比 A4 小的可打区，上下各裁 8mm、左右各约 4mm。取最坏的 8mm。这是设备属性，
+# 所以住在这里而不是 pdfgen——它只用来提示，绝不参与版面计算。
+PRINT_SAFE_MM = 8.0
+
 _VERSION = b"\x02\x00"
 OP_PRINT_JOB = 0x0002
 OP_GET_PRINTER_ATTRIBUTES = 0x000B

@@ -131,18 +131,20 @@ def test_white_ground_is_a_global_transform():
     assert canvas.getpixel((50, 50)) == (255, 255, 255)
 
 
+SAFE_PX = round(8.0 / 25.4 * pdfgen.CANVAS_DPI)  # 见 ipp.PRINT_SAFE_MM
+
+
 def test_exceeds_print_area_flags_only_content_near_the_edges():
-    # 画布四边各 8mm 打印时吃不到（实测值，见 ADR 0002）
     small = (1012, 638)
-    assert not pdfgen.exceeds_print_area([small, small], 300)
+    assert not pdfgen.exceeds_print_area([small, small], 300, SAFE_PX)
     # 铺满画布的单页内容一定伸进那一圈
-    assert pdfgen.exceeds_print_area([(pdfgen.A4_W, pdfgen.A4_H)], 300, [0])
+    assert pdfgen.exceeds_print_area([(pdfgen.A4_W, pdfgen.A4_H)], 300, SAFE_PX, [0])
 
 
 def test_exceeds_print_area_rejects_impossible_page_counts():
     # 与 compose_canvas 保持同一条校验，否则 zip 会静默截断成 2 张
     with pytest.raises(ValueError):
-        pdfgen.exceeds_print_area([(100, 100)] * 3, 300)
+        pdfgen.exceeds_print_area([(100, 100)] * 3, 300, SAFE_PX)
 
 
 def test_canvas_uses_scan_background_color():

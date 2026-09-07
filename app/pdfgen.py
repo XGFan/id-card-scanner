@@ -31,12 +31,6 @@ SINGLE_MARGIN = 0  # 单页模式不留安全边距：整幅 A4 原件按 1:1 �
 FEATHER = 60  # 贴图边缘羽化宽度（约 5mm）：在 12mm 余量的外侧平坦区完成过渡
 WHITE = (255, 255, 255)
 
-PRINT_SAFE_MM = 8.0  # 打印时画布四边吃不到的宽度（真机实测，见 ADR 0002）：
-                     # 打印机把画布 1:1 居中摆进比 A4 小的可打区，上下各裁 8mm、
-                     # 左右各约 4mm。取最坏的 8mm，只用于提示，不进版面参数——
-                     # 画布是设备无关的产物，不该为某一台打印机改版面
-PRINT_SAFE_PX = round(PRINT_SAFE_MM / 25.4 * CANVAS_DPI)
-
 
 def _layout(count: int) -> tuple[list[tuple[int, int]], int]:
     """格位（top, 高度）与安全边距。一张即单页占整页，两张即上下半页。"""
@@ -103,11 +97,15 @@ def compose_pdf(
 def exceeds_print_area(
     sizes: Sequence[tuple[int, int]],
     scan_dpi: int,
+    safe_px: int,
     margins_px: Sequence[int] | None = None,
 ) -> bool:
-    """内容是否会伸进打印机吃不到的那一圈（画布四边各 PRINT_SAFE_MM）。
+    """内容是否会伸进画布四边各 safe_px 的那一圈。
 
-    只用来在页面上提示「打印会裁掉边缘，下载的 PDF 完整」，不改变任何渲染。
+    safe_px 由调用方给（值属于打印机，见 ipp.PRINT_SAFE_MM）——这个模块必须保持
+    设备无关：画布是要下载、要发给别人、要用别的打印机打的产物，不该把某一台
+    HP 的可打区烙进版面模块。只用来提示，不改变任何渲染。
+
     只吃尺寸不吃图像——/api/state 每次渲染都要用，不能在那里解码整幅 JPEG。
     """
     if not 1 <= len(sizes) <= 2:
@@ -116,9 +114,9 @@ def exceeds_print_area(
     slots, safe = _layout(len(sizes))
     for (width, height), (top, box_h), margin_px in zip(sizes, slots, margins):
         _, (w, h), x, y, _, _ = _plan(width, height, scan_dpi, box_h, margin_px, safe)
-        if x < PRINT_SAFE_PX or x + w > A4_W - PRINT_SAFE_PX:
+        if x < safe_px or x + w > A4_W - safe_px:
             return True
-        if top + y < PRINT_SAFE_PX or top + y + h > A4_H - PRINT_SAFE_PX:
+        if top + y < safe_px or top + y + h > A4_H - safe_px:
             return True
     return False
 
