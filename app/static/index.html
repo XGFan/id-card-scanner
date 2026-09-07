@@ -118,6 +118,10 @@
 <main>
   <aside>
     <h1>证件扫描</h1>
+    <nav class="tabs" id="modebar">
+      <button class="tab" data-mode="duplex">双面证件</button>
+      <button class="tab" data-mode="single">单页</button>
+    </nav>
     <div id="devbar">
       设备：<span id="dev-name">未选择</span>
       <span id="dev-dot" class="bad">●</span>
@@ -138,8 +142,8 @@
     <p id="hint"></p>
 
     <div class="actions">
-      <button id="btn-front" disabled><span class="spinner"></span><span class="label">扫描正面</span></button>
-      <button id="btn-back" disabled><span class="spinner"></span><span class="label">扫描反面</span></button>
+      <button id="btn-a" disabled><span class="spinner"></span><span class="label"></span></button>
+      <button id="btn-b" disabled><span class="spinner"></span><span class="label"></span></button>
       <button id="btn-reset" class="ghost">重新开始</button>
     </div>
 
@@ -148,11 +152,7 @@
 
   <section id="viewer-pane">
     <div class="pane-head">
-      <nav class="tabs">
-        <button class="tab" data-tab="front">正面扫描结果<span id="tabwarn-front" class="warn" hidden> ⚠</span></button>
-        <button class="tab" data-tab="back">反面扫描结果<span id="tabwarn-back" class="warn" hidden> ⚠</span></button>
-        <button class="tab" data-tab="composite">复印件预览</button>
-      </nav>
+      <nav class="tabs" id="tabs"></nav>
       <a id="download" href="/api/pdf" download hidden>下载 PDF</a>
     </div>
     <div id="viewer">
@@ -164,12 +164,24 @@
 
 <script>
 const $ = (id) => document.getElementById(id);
-const buttons = { front: $('btn-front'), back: $('btn-back') };
+const scanButtons = [$('btn-a'), $('btn-b')];
 let scanning = false;
 let deviceOk = false;
-let lastState = { front: null, back: null };
+let lastState = { mode: 'duplex', front: null, back: null };
 
-const IDLE_HINT = '把证件放在玻璃板上，点「扫描正面」';
+/* 模式 → 该模式下的面，与服务端 main.MODES 一致 */
+const MODE_SIDES = { duplex: ['front', 'back'], single: ['single'] };
+const SIDE_TEXT = {
+  front: { scan: '扫描正面', rescan: '重扫正面', tab: '正面扫描结果', empty: '正面还未扫描' },
+  back: { scan: '扫描反面', rescan: '重扫反面', tab: '反面扫描结果', empty: '反面还未扫描' },
+  single: { scan: '开始扫描', rescan: '重新扫描', tab: '扫描结果', empty: '还未扫描' },
+};
+const IDLE_HINT = {
+  duplex: '把证件放在玻璃板上，点「扫描正面」',
+  single: '把原件放在玻璃板上，点「开始扫描」',
+};
+
+const sides = () => MODE_SIDES[lastState.mode] || MODE_SIDES.duplex;
 
 function setHint(text, isError = false) {
   $('hint').textContent = text;
@@ -182,16 +194,42 @@ const viewer = $('viewer');
 const viewImg = $('view-img');
 const view = { tab: 'front', scale: 1, tx: 0, ty: 0 };
 
-const TAB_SRC = {
-  front: (s) => s.front && `/api/preview/front?t=${s.front.ts}`,
-  back: (s) => s.back && `/api/preview/back?t=${s.back.ts}`,
-  composite: (s) => s.front && s.back && `/api/composite?t=${s.front.ts}-${s.back.ts}`,
-};
-const TAB_EMPTY = {
-  front: '正面还未扫描',
-  back: '反面还未扫描',
-  composite: '正反面都扫描完成后，这里会显示合成的 A4 复印件',
-};
+function tabSrc(tab, state) {
+  if (tab === 'composite') {
+    const stamps = sides().map((side) => state[side] && state[side].ts);
+    return stamps.every(Boolean) ? `/api/composite?t=${stamps.join('-')}` : null;
+  }
+  return state[tab] ? `/api/preview/${tab}?t=${state[tab].ts}` : null;
+}
+
+function tabEmpty(tab) {
+  if (tab !== 'composite') return SIDE_TEXT[tab].empty;
+  return lastState.mode === 'single'
+    ? '扫描完成后，这里会显示合成的 A4 复印件'
+    : '正反面都扫描完成后，这里会显示合成的 A4 复印件';
+}
+
+/* tab 随模式增减，所以整条 nav 重建；重建后当前 tab 可能已不存在，回落到第一个 */
+function buildTabs() {
+  const nav = $('tabs');
+  nav.innerHTML = '';
+  for (const tab of [...sides(), 'composite']) {
+    const el = document.createElement('button');
+    el.className = 'tab';
+    el.dataset.tab = tab;
+    el.textContent = tab === 'composite' ? '复印件预览' : SIDE_TEXT[tab].tab;
+    if (tab !== 'composite') {
+      const warn = document.createElement('span');
+      warn.className = 'warn';
+      warn.id = 'tabwarn-' + tab;
+      warn.hidden = true;
+      warn.textContent = ' ⚠';
+      el.appendChild(warn);
+    }
+    nav.appendChild(el);
+  }
+  if (!nav.querySelector(`[data-tab="${view.tab}"]`)) view.tab = sides()[0];
+}
 
 function applyTransform() {
   viewImg.style.transform = `translate(${view.tx}px, ${view.ty}px) scale(${view.scale})`;
@@ -205,14 +243,14 @@ function resetView() {
 
 function showTab(tab) {
   view.tab = tab;
-  for (const el of document.querySelectorAll('.tab')) {
+  for (const el of $('tabs').querySelectorAll('.tab')) {
     el.classList.toggle('active', el.dataset.tab === tab);
   }
   refreshViewer();
 }
 
 function refreshViewer() {
-  const src = TAB_SRC[view.tab](lastState);
+  const src = tabSrc(view.tab, lastState);
   if (src) {
     if (viewImg.dataset.src !== src) {
       viewImg.dataset.src = src;
@@ -224,7 +262,7 @@ function refreshViewer() {
   } else {
     viewImg.hidden = true;
     viewImg.dataset.src = '';
-    $('view-placeholder').textContent = TAB_EMPTY[view.tab];
+    $('view-placeholder').textContent = tabEmpty(view.tab);
     $('view-placeholder').hidden = false;
     resetView();
   }
@@ -280,8 +318,11 @@ const endDrag = () => { drag = null; viewer.classList.remove('dragging'); };
 viewer.addEventListener('pointerup', endDrag);
 viewer.addEventListener('pointercancel', endDrag);
 viewer.addEventListener('dblclick', resetView);
-document.querySelectorAll('.tab').forEach((el) =>
-  el.addEventListener('click', () => showTab(el.dataset.tab)));
+/* tab 会被重建，所以事件挂在容器上做委托 */
+$('tabs').addEventListener('click', (e) => {
+  const el = e.target.closest('.tab');
+  if (el) showTab(el.dataset.tab);
+});
 
 /* ---------- 状态渲染 ---------- */
 
@@ -294,30 +335,52 @@ function renderDevice(info) {
   render(lastState);
 }
 
-function render(state) {
-  lastState = state;
-  for (const side of ['front', 'back']) {
-    const entry = state[side];
-    $('tabwarn-' + side).hidden = !entry || entry.detected;
-    buttons[side].querySelector('.label').textContent = entry
-      ? (side === 'front' ? '重扫正面' : '重扫反面')
-      : (side === 'front' ? '扫描正面' : '扫描反面');
+function syncModeBar() {
+  for (const el of $('modebar').querySelectorAll('.tab')) {
+    el.classList.toggle('active', el.dataset.mode === lastState.mode);
   }
-  buttons.front.disabled = scanning || !deviceOk;
-  buttons.back.disabled = scanning || !deviceOk || !state.front;
+}
 
-  const done = state.front && state.back;
+function render(state) {
+  const modeChanged = state.mode !== lastState.mode;
+  lastState = state;
+  if (modeChanged) { syncModeBar(); buildTabs(); }
+
+  const list = sides();
+  list.forEach((side, i) => {
+    const entry = state[side];
+    const warn = $('tabwarn-' + side);
+    if (warn) warn.hidden = !entry || entry.detected;
+    const btn = scanButtons[i];
+    btn.hidden = false;
+    btn.dataset.side = side;
+    btn.querySelector('.label').textContent =
+      entry ? SIDE_TEXT[side].rescan : SIDE_TEXT[side].scan;
+    // 后一面要等前一面扫完（双面）；单页只有一个按钮，没有前置
+    btn.disabled = scanning || !deviceOk || (i > 0 && !state[list[i - 1]]);
+  });
+  for (let i = list.length; i < scanButtons.length; i++) {
+    scanButtons[i].hidden = true;
+    scanButtons[i].disabled = true;
+  }
+
+  const entries = list.map((side) => state[side]);
+  const done = entries.every(Boolean);
   $('download').hidden = !done;
   if (done) {
-    const bad = !state.front.detected || !state.back.detected;
-    setHint(bad ? '已生成复印件，但有一面未识别到证件边缘（用的是整幅原图），建议重扫那一面'
-                : '完成！可以下载 PDF，也可以单面重扫');
+    const bad = entries.some((entry) => !entry.detected);
+    if (!bad) setHint('完成！可以下载 PDF，也可以重扫');
+    else if (state.mode === 'single') {
+      setHint('已生成复印件，但没识别到原件边缘（用的是整幅原图），可以重扫');
+    } else {
+      setHint('已生成复印件，但有一面未识别到原件边缘（用的是整幅原图），建议重扫那一面');
+    }
   } else if (!deviceOk) {
     setHint('请先在上方选择一台可用的扫描仪');
   } else if (state.front) {
     setHint('请把证件翻面，再点「扫描反面」');
   } else {
-    setHint(IDLE_HINT);
+    setHint(IDLE_HINT[state.mode] || IDLE_HINT.duplex);
   }
   refreshViewer();
 }
@@ -325,8 +388,9 @@ function render(state) {
 async function scan(side) {
   if (scanning) return;
   scanning = true;
-  buttons.front.disabled = buttons.back.disabled = true;
-  buttons[side].classList.add('busy');
+  const btn = scanButtons[sides().indexOf(side)];
+  scanButtons.forEach((b) => { b.disabled = true; });
+  btn.classList.add('busy');
   setHint('扫描中… 请不要移动证件（约 20 秒）');
   try {
     const resp = await fetch(`/api/scan/${side}`, { method: 'POST' });
@@ -336,23 +400,22 @@ async function scan(side) {
     }
     const state = await resp.json();
     scanning = false;
-    lastState = state;
-    // 扫完自动切到最新内容：两面齐备 → 复印件，否则刚扫的那面
-    showTab(state.front && state.back ? 'composite' : side);
     render(state);
+    // 扫完自动切到最新内容：各面齐备 → 复印件，否则刚扫的那面
+    showTab(sides().every((s) => state[s]) ? 'composite' : side);
   } catch (e) {
     const state = await fetchState();
     scanning = false;
     render(state);
     setHint(e.message, true);
   } finally {
-    buttons[side].classList.remove('busy');
+    btn.classList.remove('busy');
   }
 }
 
 async function fetchState() {
   try { return await (await fetch('/api/state')).json(); }
-  catch { return { front: null, back: null }; }
+  catch { return { mode: 'duplex', front: null, back: null }; }
 }
 
 async function openPicker() {
@@ -399,13 +462,33 @@ async function selectDevice(dev) {
   }
 }
 
-buttons.front.addEventListener('click', () => scan('front'));
-buttons.back.addEventListener('click', () => scan('back'));
+scanButtons.forEach((btn) =>
+  btn.addEventListener('click', () => btn.dataset.side && scan(btn.dataset.side)));
+
+$('modebar').addEventListener('click', async (e) => {
+  const el = e.target.closest('.tab');
+  if (!el || scanning || el.dataset.mode === lastState.mode) return;
+  // 切模式即清空（服务端也会清），已有结果时先确认一次
+  if (sides().some((side) => lastState[side]) &&
+      !confirm('切换模式会清空当前扫描结果，继续？')) return;
+  try {
+    const state = await (await fetch('/api/mode', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: el.dataset.mode }),
+    })).json();
+    render(state);
+    showTab(sides()[0]);
+  } catch {
+    setHint('切换模式失败，请重试', true);
+  }
+});
+
 $('btn-reset').addEventListener('click', async () => {
   if (scanning) return;
   const state = await (await fetch('/api/reset', { method: 'POST' })).json();
-  showTab('front');
   render(state);
+  showTab(sides()[0]);
 });
 $('btn-dev').addEventListener('click', openPicker);
 $('btn-refresh').addEventListener('click', openPicker);
@@ -421,8 +504,10 @@ $('btn-manual').addEventListener('click', () => {
 (async () => {
   const state = await fetchState();
   lastState = state;
-  showTab(state.front && state.back ? 'composite' : 'front');
+  syncModeBar();
+  buildTabs();
   render(state);
+  showTab(sides().every((s) => state[s]) ? 'composite' : sides()[0]);
   try {
     const info = await (await fetch('/api/device')).json();
     renderDevice(info);

@@ -27,6 +27,9 @@ MARGIN_MM = 12.0        # 裁剪余量：足够大，让卡片周围的反光光
                         # 到平坦背景，接缝落在平坦区、配合宽羽化即不可见（迭代 9）
 EDGE_KEEPOUT_MM = 3.0   # 玻璃板边缘的白色校准带宽度：余量不得伸入该区域
                         # （宽证件≈A4 宽时余量会顶到原图边界，白边即由此而来）
+FULL_PAGE_COVERAGE = 0.95  # 框选占原图超过此比例即视为「整幅」：原件几乎铺满玻璃板，
+                        # 四周没有可用的背景，复印观感那一套（背景合成/羽化/余量）
+                        # 全部失去前提，此时跳过它们直接出整幅扫描件
 
 
 @dataclass
@@ -34,14 +37,24 @@ class DetectResult:
     image: np.ndarray                 # BGR：检测成功为摆正后的证件图（含余量），失败为原图
     detected: bool
     bg_color: tuple[int, int, int]    # 扫描背景采样色（BGR 中位数），供复印件页做底色
-    quad: np.ndarray | None = None    # 检测到的证件边界四角（原始扫描图坐标，4×2），未检出为 None
-    margin_mm: float = 0.0            # 本次裁剪实际使用的余量（证件贴边时会小于 MARGIN_MM）
+    quad: np.ndarray | None = None    # 检测到的原件边界四角（原始扫描图坐标，4×2），未检出为 None
+    margin_mm: float = 0.0            # 本次裁剪实际使用的余量（原件贴边时会小于 MARGIN_MM）
+    coverage: float = 1.0             # 框选面积占原图的比例；未检出（整幅原图）视为 1.0
 
 
-def detect_card(bgr: np.ndarray, dpi: int) -> DetectResult:
+def detect_card(
+    bgr: np.ndarray, dpi: int, max_area_cm2: float | None = A5_CM2 * 1.10
+) -> DetectResult:
+    """找边裁剪。max_area_cm2=None 表示不设面积上限（单页模式：原件可以铺满玻璃板）。
+
+    双面模式保留 A5 上限不动——那是唯一经过充分真机验证的路径；单页模式放开上限
+    确实会让玻璃板边缘阴影形成的整版轮廓变成合格候选，但那种误检的 coverage 接近 1，
+    会被 FULL_PAGE_COVERAGE 判为「整幅」而降级成一张老实的整幅扫描件，不出怪结果。
+    """
     px_per_cm = dpi / 2.54
     min_area = MIN_CARD_CM2 * px_per_cm**2
-    max_area = A5_CM2 * 1.10 * px_per_cm**2
+    image_area = float(bgr.shape[0] * bgr.shape[1])
+    max_area = image_area if max_area_cm2 is None else max_area_cm2 * px_per_cm**2
     min_side = MIN_SIDE_CM * px_per_cm
 
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
@@ -58,6 +71,7 @@ def detect_card(bgr: np.ndarray, dpi: int) -> DetectResult:
                 _estimate_bg(bgr, expanded, dpi),
                 quad=cv2.boxPoints(rect),
                 margin_mm=margin / dpi * 25.4,
+                coverage=rect[1][0] * rect[1][1] / image_area,
             )
     return DetectResult(bgr, False, _estimate_bg(bgr, None, dpi))
 
