@@ -114,17 +114,27 @@ def test_lost_true_size_is_reported_not_swallowed(page):
     _scan(page, "front")
     _scan(page, "back")
     page.evaluate("() => render({ ...lastState, scale: 0.9729, clipped: true })")
-    note = page.text_content("#clipnote")
+    note = page.text_content("#scalenote")
     assert "2.7%" in note and "不再是 1:1" in note
-    assert "PDF 完整" not in note
+    assert "PDF 完整" not in page.text_content("#clipnote")
 
     # 没缩的时候照旧只报裁边，并明确 PDF 是完整的
     page.evaluate("() => render({ ...lastState, scale: 1.0, clipped: true })")
-    note = page.text_content("#clipnote")
-    assert "PDF 完整" in note and "1:1" not in note
+    assert page.is_hidden("#scalenote")
+    assert "PDF 完整" in page.text_content("#clipnote")
 
     page.evaluate("() => render({ ...lastState, scale: 1.0, clipped: false })")
     assert page.is_hidden("#clipnote")
+
+
+def test_shrink_warning_survives_a_printerless_device(page):
+    """设备不支持 IPP 时打印面板整块隐藏，但「PDF 不再是 1:1」必须照样看得见。"""
+    _scan(page, "front")
+    _scan(page, "back")
+    page.evaluate("() => { canPrint = false; render({ ...lastState, scale: 0.988 }); }")
+    assert page.is_hidden("#printbar")
+    assert page.is_visible("#scalenote")
+    assert "1.2%" in page.text_content("#scalenote")
 
 
 def test_white_ground_reaches_preview_and_pdf_links(page):

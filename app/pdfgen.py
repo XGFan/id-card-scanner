@@ -46,6 +46,7 @@ def compose_canvas(
     background: Image.Image | None = None,
     margins_px: Sequence[int] | None = None,
     white_ground: bool = False,
+    white_basis: tuple[int, int, int] | None = None,
 ) -> Image.Image:
     """复印件页画布：PDF、页面预览与打印共用同一渲染。
 
@@ -54,7 +55,7 @@ def compose_canvas(
     缺失时回退平色 bg_color。bg_color 同时用于旋转/缩放的填充色。
     margins_px 是各面裁剪的实际余量（画布 DPI 像素），决定羽化宽度与
     「超出格位先裁余量保 1:1」的可裁量；原件贴边扫描时余量会小于默认值。
-    white_ground 为省墨白底，见 _whiten。
+    white_ground 为省墨白底，white_basis 是它的白点参考，见 _whiten。
     """
     if not 1 <= len(images) <= 2:
         raise ValueError("复印件页只支持 1 张（单页）或 2 张（双面）")
@@ -75,7 +76,7 @@ def compose_canvas(
             canvas.paste(placed, (x, top + y), _feather_mask(*size, feather))
         else:
             canvas.paste(placed, (x, top + y))
-    return _whiten(canvas) if white_ground else canvas
+    return _whiten(canvas, white_basis) if white_ground else canvas
 
 
 def compose_pdf(
@@ -132,6 +133,8 @@ def render_scale(
     静默破掉比破掉本身更糟。最常见的触发是单页模式铺满玻璃板：玻璃板 215.9mm
     宽、A4 画布 210mm，差的这 6mm 必然走兜底缩放。
     """
+    if not 1 <= len(sizes) <= 2:
+        raise ValueError("复印件页只支持 1 张（单页）或 2 张（双面）")
     margins = list(margins_px or [DEFAULT_MARGIN_PX] * len(sizes))
     slots, safe = _layout(len(sizes))
     scale = 1.0
@@ -146,12 +149,20 @@ WHITEN_PERCENTILE = 90   # 「纸白」的取样分位：整页背景占多数�
 WHITEN_MAX_GAIN = 1.6    # 增益上限：深色原件的分位值会很低，不设限会整页过曝
 
 
-def _whiten(canvas: Image.Image) -> Image.Image:
+def _whiten(
+    canvas: Image.Image, basis: tuple[int, int, int] | None = None
+) -> Image.Image:
     """省墨白底：把「纸白」全局拉伸到纯白。
 
-    基准**从画布自己取**，不能用 bg_color——那个参数身兼三职（画布填充色、旋转
-    填充色、拉伸基准），而原件铺满玻璃板时画布填充色已被换成纯白，拿它当基准
-    增益就是 1.0，LUT 退化成恒等映射：偏偏最费墨的那种页面一点也推不白。
+    basis 是白点参考，由调用方按情形给（见 main._white_basis）：
+
+    - **有真实扫描背景时必须显式传**（即那一面的背景采样色）。不能从整页猜——
+      双面版面里两张卡含余量占整页约 27.5%，只要原件比背景亮，90 分位就落进
+      卡面而不是背景：白卡放白盖板（本项目的招牌场景）背景只能从 224 抬到 227，
+      省墨在它最该起作用的地方失效。
+    - **原件铺满玻璃板时传 None**，回退到从画布取 90 分位。那时采样环带落在
+      玻璃板边缘暗带上、画布填充色又已被换成纯白（拿它当基准增益就是 1.0，
+      LUT 退化成恒等映射），两个现成的值都不能用。
 
     **必须作用在合成完的整页上**，而不是把画布底色直接设成白——贴上去的原件图
     带着真实扫描背景的余量（浅灰、有光晕梯度），纯白画布配灰余量就是迭代 8-10
@@ -164,10 +175,14 @@ def _whiten(canvas: Image.Image) -> Image.Image:
     副作用：逐通道线性增益（224→255 约 1.14 倍）会让白色原件本体轻微过曝，
     边界靠卡缘阴影维持。真复印机的「去底」也是这个代价。
     """
-    sample = np.asarray(canvas)[::8, ::8]  # 降采样取分位，够准且省
+    sample = np.asarray(canvas)[::8, ::8] if basis is None else None  # 降采样取分位
     lut: list[int] = []
     for channel in range(3):
-        white = float(np.percentile(sample[..., channel], WHITEN_PERCENTILE))
+        white = (
+            float(basis[channel])
+            if basis is not None
+            else float(np.percentile(sample[..., channel], WHITEN_PERCENTILE))
+        )
         gain = min(WHITEN_MAX_GAIN, 255.0 / max(1.0, white))
         lut.extend(min(255, round(level * gain)) for level in range(256))
     return canvas.point(lut)

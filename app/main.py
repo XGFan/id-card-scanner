@@ -245,6 +245,18 @@ def _bg_color(entry: dict) -> tuple[int, int, int]:
     return entry["bg"]
 
 
+def _white_basis(entry: dict) -> tuple[int, int, int] | None:
+    """省墨白底的白点参考。与 _bg_color 同一条判据，理由也相同。
+
+    有真实扫描背景时用采样色，让白底在最常见的场景（白卡放白盖板）真正生效；
+    原件铺满玻璃板时采样环带落在玻璃板边缘暗带上，值不可用，返回 None 让
+    _whiten 回退到从画布取分位数。
+    """
+    if entry["detected"] and entry["coverage"] > imaging.FULL_PAGE_COVERAGE:
+        return None
+    return entry["bg"]
+
+
 def _margins_px(entries: list[dict]) -> list[int]:
     return [round(e["margin_mm"] / 25.4 * pdfgen.CANVAS_DPI) for e in entries]
 
@@ -434,6 +446,7 @@ def _canvas(entries: list[dict], white_ground: bool) -> Image.Image:
         background=_page_background(entries[0]),
         margins_px=_margins_px(entries),
         white_ground=white_ground,
+        white_basis=_white_basis(entries[0]),
     )
 
 

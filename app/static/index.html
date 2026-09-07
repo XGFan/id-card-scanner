@@ -127,7 +127,8 @@
     border: 1px solid light-dark(#d2d2d7, #3a3a3c);
     background: light-dark(#fff, #1c1c1e); color: inherit;
   }
-  #printbar .note { flex-basis: 100%; margin: 0; font-size: .8rem; color: #b25000; }
+  .note { margin: 0; font-size: .8rem; color: #b25000; }
+  #printbar .note { flex-basis: 100%; }
   #view-placeholder {
     color: light-dark(#aeaeb2, #636366); font-size: .95rem;
     border: 2px dashed light-dark(#c7c7cc, #48484a); border-radius: 10px;
@@ -179,6 +180,8 @@
       <button id="btn-crop-apply" class="small" hidden>应用框选</button>
       <button id="btn-crop-auto" class="ghost small" hidden>恢复自动识别</button>
     </div>
+
+    <p class="note" id="scalenote" hidden></p>
 
     <section id="printbar" hidden>
       <button id="btn-print"><span class="spinner"></span><span class="label">打印</span></button>
@@ -643,21 +646,21 @@ function render(state) {
   $('fitwrap').hidden = !state.clipped;
   if (!state.clipped) $('fit').checked = false;
 
-  // 缩放优先报：1:1 破掉比「边缘被裁」严重得多，而且此时 PDF 也不再是原尺寸，
-  // 不能再说「下载的 PDF 完整」这种话
-  const shrunk = (state.scale || 1) < 0.999;
-  const notes = [];
-  if (shrunk) {
-    notes.push(`内容比 A4 画布大，已整体缩小 ${((1 - state.scale) * 100).toFixed(1)}%——`
-      + `纸上和 PDF 里都不再是 1:1 原尺寸。`);
-  }
-  if (state.clipped) {
-    notes.push(shrunk
-      ? '此外打印时四边各约 8mm 会被裁掉。'
-      : '内容超出可打区，打印时四边各约 8mm 会被裁掉；下载的 PDF 完整。');
-  }
-  $('clipnote').textContent = notes.join('');
-  $('clipnote').hidden = notes.length === 0;
+  // 缩放告警**不能**放进打印面板：它讲的是「PDF 里也不再是 1:1」，与能不能打印
+  // 无关，而打印面板在设备不支持 IPP 时整块隐藏——那样用户一个字都看不到，
+  // 照样下载一份不是原尺寸的 PDF
+  const shrunk = done && (state.scale || 1) < 0.999;
+  $('scalenote').textContent = shrunk
+    ? `内容比 A4 画布大，已整体缩小 ${((1 - state.scale) * 100).toFixed(1)}%——`
+      + `纸上和 PDF 里都不再是 1:1 原尺寸。`
+    : '';
+  $('scalenote').hidden = !shrunk;
+
+  $('clipnote').textContent = state.clipped
+    ? (shrunk ? '打印时四边各约 8mm 还会被裁掉。'
+              : '内容超出可打区，打印时四边各约 8mm 会被裁掉；下载的 PDF 完整。')
+    : '';
+  $('clipnote').hidden = !state.clipped;
   $('btn-print').disabled = scanning || !!crop;
   if (crop) {
     setHint('拖动四角改大小、顶部圆点旋转、框内拖动移动；虚线是会额外带上的 12mm 背景余量');

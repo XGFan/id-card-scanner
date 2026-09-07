@@ -289,6 +289,26 @@ def test_print_surfaces_device_error(client, monkeypatch):
     assert "缺纸" in resp.json()["detail"]
 
 
+def test_white_basis_uses_sampled_background_when_there_is_one(client):
+    """有真实扫描背景时白点必须用采样色，不能从整页猜分位数。
+
+    双面版面里两张卡含余量占整页约 27.5%，只要原件比背景亮，90 分位就落进卡面
+    而不是背景——白卡放白盖板（本项目的招牌场景）会只从 224 抬到 227，省墨在
+    它最该起作用的地方失效。
+    """
+    assert main._white_basis(
+        {"detected": True, "coverage": 0.30, "bg": (224, 222, 218)}
+    ) == (224, 222, 218)
+    # 识别失败时 bg 是全图中位数，同样是好值
+    assert main._white_basis(
+        {"detected": False, "coverage": 1.0, "bg": (224, 222, 218)}
+    ) == (224, 222, 218)
+    # 原件铺满玻璃板：采样环带落在边缘暗带上，值不可用 → 交给分位数兜底
+    assert main._white_basis(
+        {"detected": True, "coverage": 0.99, "bg": (116, 116, 116)}
+    ) is None
+
+
 def test_white_ground_lightens_page(client):
     client.post("/api/scan/front")
     client.post("/api/scan/back")
