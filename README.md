@@ -8,7 +8,7 @@
   原件面积上限为半张 A4（A5）。
 - **单页**：扫一次，原件居中占满整页。面积不设上限，整张 A4 也可以。
 
-术语表见 [CONTEXT.md](./CONTEXT.md)，关键架构决策见 [docs/adr/](./docs/adr/)。
+术语表见 [GLOSSARY.md](./GLOSSARY.md)，关键架构决策见 [docs/adr/](./docs/adr/)。
 
 ## 运行
 
