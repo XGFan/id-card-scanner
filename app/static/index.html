@@ -1051,7 +1051,7 @@ async function switchMode(mode) {
 }
 
 // 切模式即清空（服务端也会清）。已有结果时在模式栏下原地确认一次：
-// 点取消、按 Esc、点别处或焦点移走都收起，不切换
+// 点取消、按 Esc、点别处、焦点移走或窗口失焦都收起，不切换
 let pendingMode = null;
 
 function closeModeConfirm(refocus) {
@@ -1059,11 +1059,16 @@ function closeModeConfirm(refocus) {
   pendingMode = null;
   $('modeconfirm').hidden = true;
   document.removeEventListener('pointerdown', onModeConfirmOutside, true);
+  window.removeEventListener('blur', onModeConfirmBlur);
   if (refocus && tab) tab.focus();
 }
 
 function onModeConfirmOutside(e) {
   if (!$('modeconfirm').contains(e.target)) closeModeConfirm(false);
+}
+
+function onModeConfirmBlur() {
+  closeModeConfirm(false);
 }
 
 $('modebar').addEventListener('click', (e) => {
@@ -1078,6 +1083,7 @@ $('modebar').addEventListener('click', (e) => {
   $('modeconfirm-text').textContent = `切换会清空 ${count} 条扫描结果`;
   $('modeconfirm').hidden = false;
   document.addEventListener('pointerdown', onModeConfirmOutside, true);
+  window.addEventListener('blur', onModeConfirmBlur);
   $('btn-mode-cancel').focus();
 });
 $('btn-mode-confirm').addEventListener('click', () => {

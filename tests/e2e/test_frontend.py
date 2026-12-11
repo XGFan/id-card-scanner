@@ -41,7 +41,7 @@ def _server_state(page) -> dict:
 
 
 def test_mode_switch_with_results_confirms_in_place(page):
-    """有扫描结果时切模式先在模式栏下原地确认；取消、Esc、点别处都不切、不清。"""
+    """有扫描结果时切模式先在模式栏下原地确认；取消、Esc、点别处、窗口失焦都不切、不清。"""
     dialogs: list[str] = []
     page.on("dialog", lambda dialog: (dialogs.append(dialog.message), dialog.dismiss()))
     _scan(page, "front")
@@ -64,6 +64,12 @@ def test_mode_switch_with_results_confirms_in_place(page):
     page.click(single)
     page.click("h1")
     assert page.is_hidden("#modeconfirm")
+
+    # 切到别的标签页或应用：收起，且不把焦点抢回模式栏
+    page.click(single)
+    page.evaluate("() => window.dispatchEvent(new Event('blur'))")
+    assert page.is_hidden("#modeconfirm")
+    assert page.evaluate("() => document.activeElement.dataset.mode") is None
 
     state = _server_state(page)
     assert state["mode"] == "duplex" and state["front"] and state["back"]
