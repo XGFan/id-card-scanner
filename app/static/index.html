@@ -134,6 +134,12 @@
     padding: 0 var(--joy-space-2);
     font-size: var(--joy-text-sm);
   }
+  button.danger {
+    background: var(--joy-err-fill);
+    color: var(--joy-on-err);
+    border-color: transparent;
+  }
+  button.danger:hover:not(:disabled) { background: var(--joy-err-fill); opacity: .9; }
 
   input[type="text"],
   input[type="number"] {
@@ -325,6 +331,7 @@
   #viewer.cropping { cursor: default; }
 
   .rowbar { display: flex; gap: var(--joy-space-2); flex-wrap: wrap; align-items: center; }
+  #modeconfirm { font-size: var(--joy-text-sm); color: var(--joy-fg-secondary); }
   #printbar {
     border: 1px solid var(--joy-border);
     border-radius: var(--joy-radius-lg);
@@ -391,6 +398,11 @@
       <button class="tab" data-mode="duplex">双面证件</button>
       <button class="tab" data-mode="single">单页</button>
     </nav>
+    <div class="rowbar" id="modeconfirm" hidden>
+      <span id="modeconfirm-text"></span>
+      <button id="btn-mode-cancel" class="small quiet">取消</button>
+      <button id="btn-mode-confirm" class="small danger">确认切换</button>
+    </div>
     <div id="devbar">
       <span>设备</span>
       <span id="dev-name">未选择</span>
@@ -1024,23 +1036,63 @@ async function selectDevice(dev) {
 scanButtons.forEach((btn) =>
   btn.addEventListener('click', () => btn.dataset.side && scan(btn.dataset.side)));
 
-$('modebar').addEventListener('click', async (e) => {
-  const el = e.target.closest('.tab');
-  if (!el || scanning || el.dataset.mode === lastState.mode) return;
-  // 切模式即清空（服务端也会清），已有结果时先确认一次
-  if (sides().some((side) => lastState[side]) &&
-      !confirm('切换模式会清空当前扫描结果，继续？')) return;
+async function switchMode(mode) {
   try {
     const state = await (await fetch('/api/mode', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ mode: el.dataset.mode }),
+      body: JSON.stringify({ mode }),
     })).json();
     render(state);
     showTab(sides()[0]);
   } catch {
     setHint('切换模式失败，请重试', true);
   }
+}
+
+// 切模式即清空（服务端也会清）。已有结果时在模式栏下原地确认一次：
+// 点取消、按 Esc、点别处或焦点移走都收起，不切换
+let pendingMode = null;
+
+function closeModeConfirm(refocus) {
+  const tab = $('modebar').querySelector(`.tab[data-mode="${pendingMode}"]`);
+  pendingMode = null;
+  $('modeconfirm').hidden = true;
+  document.removeEventListener('pointerdown', onModeConfirmOutside, true);
+  if (refocus && tab) tab.focus();
+}
+
+function onModeConfirmOutside(e) {
+  if (!$('modeconfirm').contains(e.target)) closeModeConfirm(false);
+}
+
+$('modebar').addEventListener('click', (e) => {
+  const el = e.target.closest('.tab');
+  if (!el || scanning || el.dataset.mode === lastState.mode) return;
+  const count = sides().filter((side) => lastState[side]).length;
+  if (!count) {
+    switchMode(el.dataset.mode);
+    return;
+  }
+  pendingMode = el.dataset.mode;
+  $('modeconfirm-text').textContent = `切换会清空 ${count} 条扫描结果`;
+  $('modeconfirm').hidden = false;
+  document.addEventListener('pointerdown', onModeConfirmOutside, true);
+  $('btn-mode-cancel').focus();
+});
+$('btn-mode-confirm').addEventListener('click', () => {
+  const mode = pendingMode;
+  closeModeConfirm(false);
+  if (mode && !scanning) switchMode(mode);
+});
+$('btn-mode-cancel').addEventListener('click', () => closeModeConfirm(true));
+$('modeconfirm').addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  e.preventDefault();
+  closeModeConfirm(true);
+});
+$('modeconfirm').addEventListener('focusout', (e) => {
+  if (e.relatedTarget && !$('modeconfirm').contains(e.relatedTarget)) closeModeConfirm(false);
 });
 
 $('btn-reset').addEventListener('click', async () => {

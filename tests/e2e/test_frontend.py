@@ -23,9 +23,9 @@ def test_mode_switch_rebuilds_tabs_and_buttons(page):
         "back",
         "composite",
     ]
-    page.once("dialog", lambda dialog: dialog.accept())
     page.click('#modebar .tab[data-mode="single"]')
     page.wait_for_function("() => lastState.mode === 'single'")
+    assert page.is_hidden("#modeconfirm")  # 没有扫描结果，直接切换
     assert page.eval_on_selector_all("#tabs .tab", "els => els.map(e => e.dataset.tab)") == [
         "single",
         "composite",
@@ -34,6 +34,48 @@ def test_mode_switch_rebuilds_tabs_and_buttons(page):
         ".actions button:not([hidden]) .label", "els => els.map(e => e.textContent)"
     )
     assert labels == ["开始扫描"]
+
+
+def _server_state(page) -> dict:
+    return page.evaluate("async () => (await fetch('/api/state')).json()")
+
+
+def test_mode_switch_with_results_confirms_in_place(page):
+    """有扫描结果时切模式先在模式栏下原地确认；取消、Esc、点别处都不切、不清。"""
+    dialogs: list[str] = []
+    page.on("dialog", lambda dialog: (dialogs.append(dialog.message), dialog.dismiss()))
+    _scan(page, "front")
+    _scan(page, "back")
+    single = '#modebar .tab[data-mode="single"]'
+
+    page.click(single)
+    assert page.is_visible("#modeconfirm")
+    assert page.text_content("#modeconfirm-text") == "切换会清空 2 条扫描结果"
+    # 确认按钮不抢默认焦点
+    assert page.evaluate("() => document.activeElement.id") == "btn-mode-cancel"
+    page.click("#btn-mode-cancel")
+    assert page.is_hidden("#modeconfirm")
+    assert page.evaluate("() => document.activeElement.dataset.mode") == "single"
+
+    page.click(single)
+    page.keyboard.press("Escape")
+    assert page.is_hidden("#modeconfirm")
+
+    page.click(single)
+    page.click("h1")
+    assert page.is_hidden("#modeconfirm")
+
+    state = _server_state(page)
+    assert state["mode"] == "duplex" and state["front"] and state["back"]
+    assert page.evaluate("() => lastState.mode") == "duplex"
+
+    page.click(single)
+    page.click("#btn-mode-confirm")
+    page.wait_for_function("() => lastState.mode === 'single'")
+    assert page.is_hidden("#modeconfirm")
+    state = _server_state(page)
+    assert state["mode"] == "single" and state["single"] is None
+    assert dialogs == []
 
 
 def test_manual_selection_round_trips_through_the_server(page):
