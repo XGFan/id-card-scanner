@@ -25,6 +25,7 @@ import cv2
 import numpy as np
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, Response
+from fastapi.staticfiles import StaticFiles
 from PIL import Image
 from pydantic import BaseModel, Field
 
@@ -51,6 +52,7 @@ _render_lock = asyncio.Lock()
 _sides: dict[str, dict] = {}
 
 _STATIC = Path(__file__).parent / "static"
+app.mount("/static", StaticFiles(directory=_STATIC), name="static")
 
 
 def _initial_device() -> dict | None:

@@ -144,3 +144,34 @@ def test_white_ground_reaches_preview_and_pdf_links(page):
     page.click('#tabs .tab[data-tab="composite"]')
     page.wait_for_function("() => viewImg.dataset.src.includes('white=true')")
     assert "white=true" in page.get_attribute("#download", "href")
+
+
+def _assert_same_height(page, selectors: list[str], target: float, tol: float = 0.5) -> None:
+    boxes = [page.locator(sel).bounding_box() for sel in selectors]
+    for sel, box in zip(selectors, boxes):
+        assert box is not None, f"{sel} 不可见"
+        assert abs(box["height"] - target) <= tol, f"{sel} 高度为 {box['height']}px，期望 {target}px"
+    first = boxes[0]["height"]
+    for sel, box in zip(selectors[1:], boxes[1:]):
+        assert abs(box["height"] - first) <= tol, f"{sel} ({box['height']}px) 与 {selectors[0]} ({first}px) 不等高"
+
+
+def test_same_row_controls_are_30px_and_equal_height(page):
+    """同一行控件（输入框与按钮）桌面 30px 且等高，触屏兜底 44px 且等高。"""
+    # 扫描操作行
+    _assert_same_height(page, ["#btn-a", "#btn-b", "#btn-reset"], 30.0)
+
+    # 设备手动输入行：输入框 + 连接按钮
+    page.evaluate("() => { document.getElementById('picker').hidden = false; }")
+    _assert_same_height(page, ["#dev-url", "#btn-manual"], 30.0)
+
+    # 打印栏：打印按钮 + 份数输入框
+    _scan(page, "front")
+    _scan(page, "back")
+    page.wait_for_selector("#printbar:not([hidden])")
+    _assert_same_height(page, ["#btn-print", "#copies"], 30.0)
+
+    # 触屏兜底（data-pointer="coarse"）：放大到 44px 且仍等高
+    page.evaluate("() => document.documentElement.setAttribute('data-pointer', 'coarse')")
+    _assert_same_height(page, ["#dev-url", "#btn-manual"], 44.0)
+    _assert_same_height(page, ["#btn-print", "#copies"], 44.0)

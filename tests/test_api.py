@@ -428,3 +428,10 @@ def test_discover_devices(client, monkeypatch):
     devices = client.get("/api/devices/discover").json()["devices"]
     assert len(devices) == 1
     assert devices[0]["location"] == "书房"
+
+
+def test_static_joy_tokens_css(client):
+    resp = client.get("/static/styles/joy/tokens.css")
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("text/css")
+    assert "--joy-bg:" in resp.text
